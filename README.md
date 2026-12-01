@@ -57,7 +57,10 @@ repository, as the organization ruleset's required workflow (the enforcement
 layer a pull request cannot delete), and on this repository's own pull
 requests. The header comments in
 [`.github/workflows/attribution.yml`](.github/workflows/attribution.yml)
-document the run modes and the trust model.
+document the run modes and the trust model. If `refs/pull/<n>/head` is
+missing, a same-repository branch is fetched only when that object matches
+fresh pull-request metadata and the event SHA. A head in another repository
+is not fetched, and the check fails instead of skipping the scan.
 
 Adopt it with this caller:
 

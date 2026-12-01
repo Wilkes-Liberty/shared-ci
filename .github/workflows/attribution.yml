@@ -99,6 +99,12 @@ name: Attribution
 # `base..head` is readable. Cloning the fork instead leaves the base SHA
 # missing and the range unreadable, which fails the run rather than passing it,
 # but fails it for the wrong reason.
+#
+# When that virtual head ref is missing on an open same-repository pull
+# request (shared-ci#33), the fetch may use the branch ref instead. The
+# object must match fresh pull-request head metadata and the event SHA.
+# A fork head is not fetched. A mismatch fails the run. The scan is not
+# skipped and a local result is not treated as the hosted check.
 
 on:
   workflow_call:
@@ -262,7 +268,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/trusted"
-          for f in check-attribution.py strip-attribution.py; do
+          for f in check-attribution.py strip-attribution.py fetch-pr-head.py; do
             gh api "repos/${SOURCE_REPO}/contents/.github/scripts/${f}?ref=${SCRIPTS_REF}" \
               -H "Accept: application/vnd.github.raw" \
               > "$RUNNER_TEMP/trusted/${f}"
@@ -275,15 +281,18 @@ jobs:
 
       # 3. Bring the PR head into this clone. From the BASE repository's
       # refs/pull namespace, so it works for forks and leaves base and head in
-      # one repository where base..head is readable.
+      # one repository where base..head is readable. The trusted helper
+      # reports a missing virtual head ref and, for a same-repository pull
+      # request only, accepts the branch object when it matches fresh head
+      # metadata and the event SHA (shared-ci#33).
       - name: Fetch the PR head
         env:
           PR: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.head_ref }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --force origin \
-            "+refs/pull/${PR}/head:refs/heads/${BRANCH}"
+          python3 -I "$RUNNER_TEMP/trusted/fetch-pr-head.py"
 
       # 4. Work tree becomes the PR content. Safe now: nothing below runs a
       # script from it.
