@@ -1016,5 +1016,168 @@ class HistoryCorrectionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class PendingCorrectionTest(unittest.TestCase):
+    """A pending note can change only through an explicit hash manifest.
+
+    shared-ci#49. Archive corrections do not cover this case.
+    """
+
+    canary = "PRIVATE_PENDING_CANARY"
+    fragment_path = "changelog.d/49-pending-note.md"
+    other_path = "changelog.d/48-unrelated.md"
+    manifest_path = "changelog.pending-corrections/49-pending-note.json"
+
+    def setUp(self):
+        self.box = Sandbox()
+        self.box.write("CHANGELOG.md", BASE)
+        self.box.write(self.fragment_path, fragment("Fixed", self.canary))
+        self.box.write(self.other_path, fragment("Added", "Leave this note alone."))
+        self.base = self.box.commit_all("pending notes")
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def manifest_for(self, before: bytes, after: bytes) -> None:
+        manifest = {
+            "schema": 1,
+            "reason": "pending-note-correction",
+            "fragment": self.fragment_path,
+            "before_sha256": hashlib.sha256(before).hexdigest(),
+            "after_sha256": hashlib.sha256(after).hexdigest(),
+        }
+        self.box.write(self.manifest_path, json.dumps(manifest))
+
+    def correct(self, body="Reviewed public wording."):
+        before = (self.box.repo / self.fragment_path).read_bytes()
+        after = fragment("Fixed", body).encode()
+        (self.box.repo / self.fragment_path).write_bytes(after)
+        self.manifest_for(before, after)
+        return self.box.commit_all("correct pending note")
+
+    def check(self, enabled=True, *extra):
+        args = ["check", "--base", self.base, "--enforce-fragments", "--preserve-history"]
+        if enabled:
+            args.append("--allow-pending-corrections")
+        return self.box.run(*args, *extra)
+
+    def assertRejected(self, result):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn(self.canary, result.stdout + result.stderr)
+
+    def test_wording_correction_passes_without_a_changelog_label(self):
+        self.correct()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        labelled = self.check(True, "--require-entry")
+        self.assertEqual(labelled.returncode, 0, labelled.stdout + labelled.stderr)
+
+    def test_opt_in_is_required_and_ordinary_fragments_still_pass(self):
+        self.correct()
+        self.assertRejected(self.check(False))
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        self.box.write("changelog.d/50-ordinary.md", fragment("Changed", "A normal entry."))
+        self.box.commit_all("ordinary fragment")
+        ordinary = self.box.run(
+            "check", "--base", self.base, "--enforce-fragments", "--allow-pending-corrections",
+        )
+        self.assertEqual(ordinary.returncode, 0, ordinary.stdout + ordinary.stderr)
+
+    def test_unrelated_fragment_changelog_and_deletion_fail(self):
+        self.correct()
+        self.box.write(self.other_path, fragment("Added", "Silent rewrite."))
+        self.box.commit_all("unrelated fragment")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        self.correct()
+        path = self.box.repo / "CHANGELOG.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("baseline", "rewritten archive"), encoding="utf-8")
+        self.box.commit_all("archive edit")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        before = (self.box.repo / self.fragment_path).read_bytes()
+        (self.box.repo / self.fragment_path).unlink()
+        self.manifest_for(before, b"")
+        self.box.commit_all("delete the note")
+        self.assertRejected(self.check())
+
+    def test_stale_malformed_noop_and_mixed_edits_fail_without_echoing_the_note(self):
+        before = (self.box.repo / self.fragment_path).read_bytes()
+        after = fragment("Fixed", "Reviewed public wording.").encode()
+        (self.box.repo / self.fragment_path).write_bytes(after)
+        self.manifest_for(b"stale-base", after)
+        self.box.commit_all("stale binding")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        before = (self.box.repo / self.fragment_path).read_bytes()
+        after = b"---\nsection: Fixed\n---\n\n"
+        (self.box.repo / self.fragment_path).write_bytes(after)
+        self.manifest_for(before, after)
+        self.box.commit_all("malformed fragment")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        raw = (self.box.repo / self.fragment_path).read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.box.write(self.manifest_path, json.dumps({
+            "schema": 1,
+            "reason": "pending-note-correction",
+            "fragment": self.fragment_path,
+            "before_sha256": digest,
+            "after_sha256": digest,
+        }))
+        self.box.commit_all("no-op hashes")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        self.correct()
+        self.box.write("changelog.d/50-extra.md", fragment("Added", "Mixed addition."))
+        self.box.commit_all("mixed addition")
+        self.assertRejected(self.check())
+
+    def test_unsafe_manifest_does_not_echo_rejected_content(self):
+        self.correct()
+        manifest = json.loads((self.box.repo / self.manifest_path).read_text(encoding="utf-8"))
+        manifest["reason"] = self.canary
+        self.box.write(self.manifest_path, json.dumps(manifest))
+        self.box.commit_all("bad reason")
+        self.assertRejected(self.check())
+
+        self.box.git("reset", "--hard", self.base)
+        self.box.git("clean", "-fd")
+        self.correct()
+        target = self.box.repo / self.fragment_path
+        target.unlink()
+        target.symlink_to("../outside.md")
+        self.box.commit_all("symlink fragment")
+        self.assertRejected(self.check())
+
+    def test_existing_manifest_is_immutable_and_compile_keeps_history(self):
+        self.base = self.correct()
+        archive = (self.box.repo / "CHANGELOG.md").read_bytes()
+        compiled = self.box.run("compile", "--version", "1.4.0", "--date", "2026-10-07", "--preserve-history")
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        compiled_text = (self.box.repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("Reviewed public wording.", compiled_text)
+        self.assertIn("baseline that must survive compile byte for byte", compiled_text)
+        self.assertEqual(
+            (self.box.repo / "CHANGELOG.md").read_bytes().split(b"## [0.1.0]")[1],
+            archive.split(b"## [0.1.0]")[1],
+        )
+        self.box.commit_all("compile")
+        path = self.box.repo / self.manifest_path
+        path.write_text("{}\n", encoding="utf-8")
+        self.box.commit_all("rewrite manifest")
+        self.assertRejected(self.check())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

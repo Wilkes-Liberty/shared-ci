@@ -168,6 +168,7 @@ Set `enforce-fragments: true` after adoption to reject direct edits to the share
 | `allow-initial-release` | `false` | Permit a versioned project with no published release yet. |
 | `preserve-history` | `false` | Validate pending sections without requiring old release bodies to follow current heading rules. |
 | `allow-history-corrections` | `false` | Accept one explicitly manifested archive correction plus one ordinary fragment. |
+| `allow-pending-corrections` | `false` | Accept one manifested edit of an existing pending fragment. |
 
 `preserve-history` never permits a release compile to rewrite an archive. Existing handwritten unreleased notes are retained during adoption and included in the next compile. Correct malformed pending sections once, preserving their prose; do not reformat old releases.
 
@@ -239,6 +240,42 @@ Use the normal maintainer review and release process for this exception. Release
 the shared implementation and verify `v1` before changing a consuming caller.
 The reusable workflow still fetches the checker from its own exact workflow
 commit; no caller-supplied script or additional write permission is introduced.
+
+#### Audited pending-fragment corrections
+
+Editing an existing file under `changelog.d/` is still rejected. A pending
+note can be corrected before release only as its own transaction. It does
+not use the archive-correction manifest, and it does not weaken compilation.
+
+After a shared-ci release containing this feature is available at `v1`, a
+caller may enable `allow-pending-corrections: true`. It defaults to false.
+Keep `enforce-fragments: true`. The CLI equivalent is
+`check --allow-pending-corrections --enforce-fragments --base <comparison-commit>`.
+
+The pull request adds one manifest and changes exactly one existing fragment.
+`CHANGELOG.md`, released history, every other fragment and every archive
+manifest stay byte-for-byte identical. Example
+`changelog.pending-corrections/49-pending-note.json`:
+
+```json
+{
+  "schema": 1,
+  "reason": "pending-note-correction",
+  "fragment": "changelog.d/49-pending-note.md",
+  "before_sha256": "<64 lowercase hex characters of the base fragment>",
+  "after_sha256": "<64 lowercase hex characters of the corrected fragment>"
+}
+```
+
+Hash the fragment file's raw UTF-8 bytes, front matter included, with no
+newline normalization. The only reason code is `pending-note-correction`.
+The corrected fragment must still parse. A no-op hash, a stale base hash, a
+new fragment, a deleted fragment, a second fragment edit, a changelog edit,
+a malformed fragment, an unknown field, a symlink or a second manifest
+fails. Diagnostics do not echo the note. Existing manifests are immutable.
+The transaction cannot be combined with a release compile or an archive
+correction. An ordinary one-fragment pull request stays valid without the
+flag.
 
 #### Adoption and release protocol
 
