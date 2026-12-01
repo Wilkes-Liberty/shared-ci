@@ -1042,8 +1042,9 @@ class CommittedSnapshotTest(unittest.TestCase):
 
         dirty = self.box.run("check", "--base", base, "--enforce-fragments", "--head", "HEAD")
         self.assertEqual(dirty.returncode, 0, dirty.stdout + dirty.stderr)
-        self.assertIn(f"validated committed snapshots: base {base} head {head}", dirty.stdout)
-        self.assertIn("not the worktree", dirty.stdout)
+        self.assertIn(f"comparison revisions: base {base} head {head}", dirty.stdout)
+        self.assertIn("entry and lossless checks read those commits", dirty.stdout)
+        self.assertIn("deleted-heading checks read the worktree changelog", dirty.stdout)
         self.assertNotIn("Uncommitted wording.", dirty.stdout + dirty.stderr)
         self.assertIn("Uncommitted wording.", path.read_text(encoding="utf-8"))
 
@@ -1051,7 +1052,7 @@ class CommittedSnapshotTest(unittest.TestCase):
         revised = self.box.commit_all("wording change")
         rejected = self.box.run("check", "--base", base, "--enforce-fragments")
         self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
-        self.assertIn(f"validated committed snapshots: base {base} head {revised}", rejected.stdout)
+        self.assertIn(f"comparison revisions: base {base} head {revised}", rejected.stdout)
         self.assertIn("lossless compiler output", rejected.stdout)
         self.assertNotIn("Uncommitted wording.", rejected.stdout + rejected.stderr)
 

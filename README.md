@@ -181,17 +181,22 @@ Use the same `--format`, `--extra-sections`, `--allow-initial-release`, and `--p
 
 #### Committed snapshots
 
-`check --base` compares the committed git objects for `--base` and `--head`
-(default `HEAD`). After rebinding a lagged merge commit, the output names
-those two SHAs. The lossless archive check reads `git show <head>:CHANGELOG.md`.
-An uncommitted wording edit is not part of the comparison: the worktree can
-look valid while the command still validates the previous commit, and the
-same edit fails after it is committed. The checker does not reject a dirty
-worktree and does not read the worktree in place of `HEAD`.
+`check --base` names the committed revisions used by the entry check and the
+lossless archive check. `--head` defaults to `HEAD`. After rebinding a lagged
+merge commit, the output names those two SHAs. The lossless archive check
+reads `git show <head>:CHANGELOG.md`. Structure checks, and the comparison
+that looks for a deleted release heading, still read the changelog in the
+worktree.
+
+An uncommitted wording edit is not part of the entry or lossless comparison.
+That part of the command can pass against the previous commit, and the same
+edit fails after it is committed. The checker does not reject a dirty
+worktree.
 
 Qualify the committed head before publication. `git status` should be clean
 and `git rev-parse HEAD` should be the commit you intend to publish. A local
-pass is evidence about that commit, not about uncommitted edits.
+pass of the entry check is evidence about that commit, not about uncommitted
+edits.
 
 #### Audited archive corrections
 

@@ -23,10 +23,12 @@ heading, so the notes it publishes stay the section it already extracts.
   one new fragment and did not touch ``CHANGELOG.md``, or it is the release
   compile (the version heading appeared and the fragments were deleted).
 
-``check --base`` compares committed objects. ``--head`` defaults to ``HEAD``.
-The lossless archive read is ``git show <head>:CHANGELOG.md``. A dirty
-worktree is not that snapshot and is not, by itself, a failure. Qualify the
-committed head before treating a local check as publication evidence.
+``check --base`` names the committed revisions used by the entry and lossless
+checks. ``--head`` defaults to ``HEAD``. The lossless archive read is
+``git show <head>:CHANGELOG.md``. Structure checks and the deleted-heading
+comparison still read the worktree changelog. A dirty worktree is not, by
+itself, a failure. Qualify the committed head before treating a local entry
+check as publication evidence.
 
 Stdlib only. The workflow fetches this file from Wilkes-Liberty/shared-ci;
 callers do not vendor it.
@@ -975,14 +977,16 @@ def cmd_check(args: argparse.Namespace) -> int:
         resolved_head = rev_parse(cwd, head)
         if resolved_base and resolved_head:
             print(
-                "validated committed snapshots: "
+                "comparison revisions: "
                 f"base {resolved_base} head {resolved_head}; "
-                f"{args.changelog} was read from those commits, not the worktree"
+                "entry and lossless checks read those commits. "
+                "Structure and deleted-heading checks read the worktree changelog."
             )
         else:
             print(
-                "validated committed snapshots: comparison uses committed "
-                "git objects only; the worktree is not the snapshot under test"
+                "comparison revisions are unresolved; entry and lossless "
+                "checks use committed git objects. Structure and "
+                "deleted-heading checks read the worktree changelog."
             )
         previous = show_file(cwd, base, args.changelog)
         if previous is None:
@@ -1093,7 +1097,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--base",
         help="git rev whose release headings must still be present; "
-             "compared as a committed object, not as worktree text",
+             "entry and lossless checks compare this committed object",
     )
     check.add_argument("--head", default="HEAD")
     check.add_argument(
