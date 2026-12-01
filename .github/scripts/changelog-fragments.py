@@ -854,8 +854,17 @@ def pending_correction_transaction(
     Released history, the changelog bytes, unrelated fragments and existing
     manifests stay put. This is not an archive correction and not a release
     compile. Diagnostics do not echo fragment text.
+
+    With the feature off and no pending manifest in either snapshot, return
+    before the transaction path rules. Callers that still pass a trailing
+    slash, such as ``--fragments changelog.d/``, keep the historical check.
     """
     try:
+        if not enabled:
+            old_audit = correction_tree(cwd, base, [PENDING_CORRECTIONS_DIR])
+            new_audit = correction_tree(cwd, head, [PENDING_CORRECTIONS_DIR])
+            if not old_audit and not new_audit:
+                return False, []
         paths = [changelog, fragments, PENDING_CORRECTIONS_DIR, CORRECTIONS_DIR]
         if not all(correction_path(path) for path in paths):
             raise ValueError("pending correction comparison requires normalized paths")
@@ -1071,7 +1080,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     errors = structure_errors(text, allowed, args.format, args.allow_initial_release, args.preserve_history)
     _found, fragment_errors = load_fragments(fragments, allowed)
-    errors.extend(fragment_errors)
 
     if args.base:
         cwd = Path.cwd()
@@ -1094,7 +1102,12 @@ def cmd_check(args: argparse.Namespace) -> int:
             cwd, base, head, args.changelog, args.fragments, allowed,
             args.allow_pending_corrections,
         )
-        errors.extend(pending_errors)
+        if pending_errors:
+            # load_fragments quotes front-matter lines. A rejected pending
+            # transaction, including a missing opt-in, reports only the
+            # generic failure so that text stays out of the CI log.
+            return emit(pending_errors)
+        errors.extend(fragment_errors)
         if correction and pending:
             errors.append(PENDING_ERROR)
         if args.require_entry or args.enforce_fragments:
@@ -1103,12 +1116,14 @@ def cmd_check(args: argparse.Namespace) -> int:
                              allowed, args.format, args.require_entry, args.allow_initial_release,
                              args.preserve_history, correction or pending)
             )
-    elif args.require_entry or args.enforce_fragments or args.allow_history_corrections or args.allow_pending_corrections:
-        option = "--allow-pending-corrections" if args.allow_pending_corrections else (
-            "--allow-history-corrections" if args.allow_history_corrections else "--require-entry"
-        )
-        print(f"error: {option} needs --base", file=sys.stderr)
-        return 2
+    else:
+        errors.extend(fragment_errors)
+        if args.require_entry or args.enforce_fragments or args.allow_history_corrections or args.allow_pending_corrections:
+            option = "--allow-pending-corrections" if args.allow_pending_corrections else (
+                "--allow-history-corrections" if args.allow_history_corrections else "--require-entry"
+            )
+            print(f"error: {option} needs --base", file=sys.stderr)
+            return 2
 
     return emit(errors, "Changelog fragments OK.")
 

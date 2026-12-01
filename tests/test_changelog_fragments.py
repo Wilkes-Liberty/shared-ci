@@ -1064,6 +1064,27 @@ class PendingCorrectionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertNotIn(self.canary, result.stdout + result.stderr)
 
+    def test_disabled_feature_accepts_the_historical_fragments_path(self):
+        self.box.write("changelog.d/50-ordinary.md", fragment("Changed", "A normal entry."))
+        self.box.commit_all("ordinary fragment")
+        result = self.box.run(
+            "check", "--base", self.base, "--fragments", "changelog.d/",
+            "--enforce-fragments",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("pending", (result.stdout + result.stderr).lower())
+
+    def test_malformed_front_matter_reports_only_the_generic_failure(self):
+        before = (self.box.repo / self.fragment_path).read_bytes()
+        after = f"---\n{self.canary}\n---\n".encode()
+        (self.box.repo / self.fragment_path).write_bytes(after)
+        self.manifest_for(before, after)
+        self.box.commit_all("malformed front matter")
+        for enabled in (True, False):
+            result = self.check(enabled)
+            self.assertRejected(result)
+            self.assertNotIn("front matter", result.stdout + result.stderr)
+
     def test_wording_correction_passes_without_a_changelog_label(self):
         self.correct()
         result = self.check()
