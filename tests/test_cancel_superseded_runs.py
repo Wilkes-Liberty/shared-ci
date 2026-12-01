@@ -78,6 +78,13 @@ class SelectRunsTest(unittest.TestCase):
             [],
         )
 
+    def test_missing_pull_request_metadata_is_not_cancelled(self):
+        bare = run(2, self.old)
+        bare["pull_requests"] = []
+        missing = run(3, self.old)
+        del missing["pull_requests"]
+        self.assertEqual(self.select([bare, missing]), [])
+
     def test_other_branch_other_pull_request_and_other_workflow_stay(self):
         self.assertEqual(
             self.select([
@@ -152,6 +159,11 @@ class CancelCommandTest(unittest.TestCase):
                           "path": ".github/workflows/attribution.yml",
                           "pull_requests": [{{"number": 7}}]}}
                     ]}}))
+                elif args[:2] == ["api", "--paginate"] and args[2].endswith("/actions/runs/2"):
+                    print(json.dumps({{"id": 2, "status": "queued", "event": "pull_request",
+                      "head_sha": "{old}", "head_branch": "feature",
+                      "path": ".github/workflows/attribution.yml",
+                      "pull_requests": [{{"number": 7}}]}}))
                 elif args[:2] == ["api", "--paginate"]:
                     print(json.dumps({{"workflow_runs": []}}))
                 elif args[:3] == ["api", "-X", "POST"]:
@@ -181,6 +193,180 @@ class CancelCommandTest(unittest.TestCase):
             self.assertEqual(len(posted), 1)
             self.assertIn("repos/example/project/actions/runs/2/cancel", posted[0])
             self.assertNotIn("repos/example/project/actions/runs/3/cancel", posted[0])
+
+    def test_head_advance_during_listing_cancels_only_the_old_run(self):
+        old = "d" * 40
+        advanced = "e" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = root / "calls.txt"
+            listed = root / "listed"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text("#!" + sys.executable + "\n" + textwrap.dedent(f"""
+                import json, os, pathlib, sys
+                args = sys.argv[1:]
+                pathlib.Path(os.environ["GH_CALLS"]).open("a").write(json.dumps(args) + "\\n")
+                listed = pathlib.Path(os.environ["LISTED"])
+                old = "{old}"
+                advanced = "{advanced}"
+                def item(run_id, sha, status="queued"):
+                    return {{"id": run_id, "status": status, "event": "pull_request",
+                             "head_sha": sha, "head_branch": "feature",
+                             "path": ".github/workflows/attribution.yml",
+                             "pull_requests": [{{"number": 7}}]}}
+                if args[:2] == ["api", "--paginate"] and "/pulls/" in args[2]:
+                    sha = advanced if listed.exists() else old
+                    print(json.dumps({{"head": {{"sha": sha, "ref": "feature"}}}}))
+                elif args[:2] == ["api", "--paginate"] and "status=queued" in args[2]:
+                    listed.write_text("1")
+                    print(json.dumps({{"workflow_runs": [item(2, old), item(5, advanced)]}}))
+                elif args[:2] == ["api", "--paginate"] and args[2].endswith("/actions/runs/2"):
+                    print(json.dumps(item(2, old)))
+                elif args[:2] == ["api", "--paginate"]:
+                    print(json.dumps({{"workflow_runs": []}}))
+                elif args[:3] == ["api", "-X", "POST"]:
+                    print("{{}}")
+                else:
+                    raise SystemExit(2)
+            """))
+            gh.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "GH_TOKEN": "synthetic-token",
+                "GITHUB_REPOSITORY": "example/project",
+                "PR": "7",
+                "OWN_RUN": "9",
+                "GH_CALLS": str(calls),
+                "LISTED": str(listed),
+            })
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            posted = [
+                json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()
+                if "-X" in line
+            ]
+            self.assertEqual(len(posted), 1, posted)
+            self.assertIn("repos/example/project/actions/runs/2/cancel", posted[0])
+            self.assertNotIn("repos/example/project/actions/runs/5/cancel", posted[0])
+
+    def test_head_change_before_cancel_cancels_nothing(self):
+        first = "e" * 40
+        second = "f" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = root / "calls.txt"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text("#!" + sys.executable + "\n" + textwrap.dedent(f"""
+                import json, os, pathlib, sys
+                args = sys.argv[1:]
+                pathlib.Path(os.environ["GH_CALLS"]).open("a").write(json.dumps(args) + "\\n")
+                count = pathlib.Path(os.environ["PULL_COUNT"])
+                if args[:2] == ["api", "--paginate"] and "/pulls/" in args[2]:
+                    seen = int(count.read_text() or "0") if count.exists() else 0
+                    seen += 1
+                    count.write_text(str(seen))
+                    sha = "{first}" if seen == 1 else "{second}"
+                    print(json.dumps({{"head": {{"sha": sha, "ref": "feature"}}}}))
+                elif args[:2] == ["api", "--paginate"] and "status=queued" in args[2]:
+                    print(json.dumps({{"workflow_runs": [{{
+                        "id": 2, "status": "queued", "event": "pull_request",
+                        "head_sha": "{"a" * 40}", "head_branch": "feature",
+                        "path": ".github/workflows/attribution.yml",
+                        "pull_requests": [{{"number": 7}}]
+                    }}]}}))
+                elif args[:2] == ["api", "--paginate"]:
+                    print(json.dumps({{"workflow_runs": []}}))
+                elif args[:3] == ["api", "-X", "POST"]:
+                    print("{{}}")
+                else:
+                    raise SystemExit(2)
+            """))
+            gh.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                "GH_TOKEN": "synthetic-token",
+                "GITHUB_REPOSITORY": "example/project",
+                "PR": "7",
+                "OWN_RUN": "9",
+                "GH_CALLS": str(calls),
+                "PULL_COUNT": str(root / "pull-count"),
+            })
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("head changed", result.stdout)
+            posted = [line for line in calls.read_text(encoding="utf-8").splitlines() if "-X" in line]
+            self.assertEqual(posted, [])
+
+    def test_run_that_starts_or_cannot_be_reread_is_left_queued(self):
+        current = "c" * 40
+        old = "d" * 40
+        for mode in ("started", "unreadable"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    calls = root / "calls.txt"
+                    bin_dir = root / "bin"
+                    bin_dir.mkdir()
+                    gh = bin_dir / "gh"
+                    status = "in_progress" if mode == "started" else "queued"
+                    fail = "1" if mode == "unreadable" else "0"
+                    gh.write_text("#!" + sys.executable + "\n" + textwrap.dedent(f"""
+                        import json, os, pathlib, sys
+                        args = sys.argv[1:]
+                        pathlib.Path(os.environ["GH_CALLS"]).open("a").write(json.dumps(args) + "\\n")
+                        if args[:2] == ["api", "--paginate"] and "/pulls/" in args[2]:
+                            print(json.dumps({{"head": {{"sha": "{current}", "ref": "feature"}}}}))
+                        elif args[:2] == ["api", "--paginate"] and "status=queued" in args[2]:
+                            print(json.dumps({{"workflow_runs": [{{
+                                "id": 2, "status": "queued", "event": "pull_request",
+                                "head_sha": "{old}", "head_branch": "feature",
+                                "path": ".github/workflows/attribution.yml",
+                                "pull_requests": [{{"number": 7}}]
+                            }}]}}))
+                        elif args[:2] == ["api", "--paginate"] and args[2].endswith("/actions/runs/2"):
+                            if "{fail}" == "1":
+                                raise SystemExit(1)
+                            print(json.dumps({{"id": 2, "status": "{status}", "event": "pull_request",
+                              "head_sha": "{old}", "head_branch": "feature",
+                              "path": ".github/workflows/attribution.yml",
+                              "pull_requests": [{{"number": 7}}]}}))
+                        elif args[:2] == ["api", "--paginate"]:
+                            print(json.dumps({{"workflow_runs": []}}))
+                        elif args[:3] == ["api", "-X", "POST"]:
+                            print("{{}}")
+                        else:
+                            raise SystemExit(2)
+                    """))
+                    gh.chmod(0o755)
+                    env = os.environ.copy()
+                    env.update({
+                        "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                        "GH_TOKEN": "synthetic-token",
+                        "GITHUB_REPOSITORY": "example/project",
+                        "PR": "7",
+                        "OWN_RUN": "9",
+                        "GH_CALLS": str(calls),
+                    })
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    posted = [
+                        line for line in calls.read_text(encoding="utf-8").splitlines()
+                        if "-X" in line
+                    ]
+                    self.assertEqual(posted, [])
+                    self.assertIn("left it", result.stdout)
 
 
 if __name__ == "__main__":
