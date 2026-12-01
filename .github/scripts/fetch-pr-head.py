@@ -20,7 +20,6 @@ import subprocess
 import sys
 
 SHA = re.compile(r"[0-9a-f]{40}")
-REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -48,7 +47,17 @@ def require_sha(value: str, label: str) -> str:
 
 
 def require_ref(value: str) -> str:
-    if REF_NAME.fullmatch(value or "") is None or value.startswith("-") or ".." in value.split("/"):
+    """Accept a Git branch name, including ``_fix`` and ``feature+fix``.
+
+    The primary fetch writes ``refs/heads/<branch>``. That destination has
+    to be a legal ref before the refspec is built, and an ASCII subset
+    rejected names the previous fetch accepted (shared-ci#33).
+    """
+    if not value or any(ord(char) < 32 or char == "\x7f" for char in value):
+        raise RuntimeError("pull request branch name is not a safe git ref")
+    qualified = f"refs/heads/{value}"
+    result = git("check-ref-format", "--normalize", qualified)
+    if result.returncode != 0 or result.stdout.strip() != qualified:
         raise RuntimeError("pull request branch name is not a safe git ref")
     return value
 

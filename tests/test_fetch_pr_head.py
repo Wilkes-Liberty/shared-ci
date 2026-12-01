@@ -90,6 +90,29 @@ class FetchPrHeadTest(unittest.TestCase):
         self.assertIn("refs/pull/6/head", result.stdout)
         self.assertEqual(self.git("rev-parse", "refs/heads/feature").stdout.strip(), self.tip)
 
+    def test_git_branch_names_still_use_the_virtual_head(self):
+        self.publish("refs/pull/6/head")
+        self.env["GH_FAIL"] = "1"
+        for branch in ("_fix", "feature+fix", "-fix"):
+            with self.subTest(branch=branch):
+                self.env["BRANCH"] = branch
+                result = self.fetch()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("refs/pull/6/head", result.stdout)
+                self.assertNotIn("gh", result.stderr.lower())
+                self.assertEqual(
+                    self.git("rev-parse", f"refs/heads/{branch}").stdout.strip(),
+                    self.tip,
+                )
+
+    def test_illegal_branch_fails_before_fetch(self):
+        self.publish("refs/pull/6/head")
+        self.env["BRANCH"] = "feature..fix"
+        result = self.fetch()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("not a safe git ref", result.stderr)
+        self.assertNotIn("fetched", result.stdout)
+
     def test_missing_virtual_head_uses_matching_same_repository_branch(self):
         self.publish("refs/pull/6/merge")
         result = self.fetch()

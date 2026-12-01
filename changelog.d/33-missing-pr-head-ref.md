@@ -1,6 +1,6 @@
 ---
-section: Fixed
+section: Added
 ---
-When an open pull request has no virtual head ref, attribution can fetch
-the same-repository branch only if that object matches fresh head metadata
-and the event SHA. A fork head is not fetched, and the scan is not skipped.
+Add a trusted helper that fetches a missing virtual pull-request head from
+the same repository only when that object matches fresh head metadata and
+the event SHA. A fork head is not fetched.
