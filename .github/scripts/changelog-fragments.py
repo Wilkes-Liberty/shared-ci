@@ -23,6 +23,11 @@ heading, so the notes it publishes stay the section it already extracts.
   one new fragment and did not touch ``CHANGELOG.md``, or it is the release
   compile (the version heading appeared and the fragments were deleted).
 
+``check --base`` compares committed objects. ``--head`` defaults to ``HEAD``.
+The lossless archive read is ``git show <head>:CHANGELOG.md``. A dirty
+worktree is not that snapshot and is not, by itself, a failure. Qualify the
+committed head before treating a local check as publication evidence.
+
 Stdlib only. The workflow fetches this file from Wilkes-Liberty/shared-ci;
 callers do not vendor it.
 
@@ -966,6 +971,19 @@ def cmd_check(args: argparse.Namespace) -> int:
         cwd = Path.cwd()
         head = args.head or "HEAD"
         base = comparison_base(cwd, args.base, head, args.pr_head)
+        resolved_base = rev_parse(cwd, base)
+        resolved_head = rev_parse(cwd, head)
+        if resolved_base and resolved_head:
+            print(
+                "validated committed snapshots: "
+                f"base {resolved_base} head {resolved_head}; "
+                f"{args.changelog} was read from those commits, not the worktree"
+            )
+        else:
+            print(
+                "validated committed snapshots: comparison uses committed "
+                "git objects only; the worktree is not the snapshot under test"
+            )
         previous = show_file(cwd, base, args.changelog)
         if previous is None:
             print(
@@ -1074,7 +1092,8 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--fragments", default="changelog.d")
     check.add_argument(
         "--base",
-        help="git rev whose release headings must still be present",
+        help="git rev whose release headings must still be present; "
+             "compared as a committed object, not as worktree text",
     )
     check.add_argument("--head", default="HEAD")
     check.add_argument(

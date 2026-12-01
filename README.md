@@ -179,6 +179,20 @@ python3 -I /tmp/changelog-fragments.py render --version 1.5.0 --date 2026-10-25
 
 Use the same `--format`, `--extra-sections`, `--allow-initial-release`, and `--preserve-history` options for check, render, and compile. Calendar and rolling formats omit `--version` and archive by `--date`. One compile owns each archive heading; two release-finalize PRs for the same version or day are not independent.
 
+#### Committed snapshots
+
+`check --base` compares the committed git objects for `--base` and `--head`
+(default `HEAD`). After rebinding a lagged merge commit, the output names
+those two SHAs. The lossless archive check reads `git show <head>:CHANGELOG.md`.
+An uncommitted wording edit is not part of the comparison: the worktree can
+look valid while the command still validates the previous commit, and the
+same edit fails after it is committed. The checker does not reject a dirty
+worktree and does not read the worktree in place of `HEAD`.
+
+Qualify the committed head before publication. `git status` should be clean
+and `git rev-parse HEAD` should be the commit you intend to publish. A local
+pass is evidence about that commit, not about uncommitted edits.
+
 #### Audited archive corrections
 
 An archive correction is a separate, explicitly reviewed transaction. It is not
