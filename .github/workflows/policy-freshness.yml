@@ -1,0 +1,27 @@
+name: Policy run freshness
+
+# Reference caller for cancel-superseded-runs.yml. Consumer repositories
+# pin @v1 and add the same job beside attribution and agent-perspective.
+# Do not add cancellation logic here.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  cancel-superseded:
+    if: github.event.pull_request.number || github.event.issue.pull_request
+    uses: ./.github/workflows/cancel-superseded-runs.yml
+    with:
+      pr: ${{ github.event.pull_request.number || github.event.issue.number }}

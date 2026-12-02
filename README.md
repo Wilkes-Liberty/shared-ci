@@ -94,6 +94,36 @@ jobs:
     uses: Wilkes-Liberty/shared-ci/.github/workflows/attribution.yml@v1
 ```
 
+Do not put cancellation inside this caller. Its concurrency group would
+queue that job with the runs it is meant to drain. Add the separate
+workflow below, in its own file. The block above stays as it is: the head
+SHA stays, `cancel-in-progress` stays false, and `queue: max` stays.
+Same-head duplicates still both finish. In-progress runs, including the
+run that just stripped a commit, are not cancelled. Attribution stays on
+its configured runner. Adopt the separate workflow after `v1` contains
+`cancel-superseded-runs.yml`.
+
+```yaml
+# .github/workflows/policy-freshness.yml
+name: Policy run freshness
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+jobs:
+  cancel-superseded:
+    uses: Wilkes-Liberty/shared-ci/.github/workflows/cancel-superseded-runs.yml@v1
+    with:
+      pr: ${{ github.event.pull_request.number }}
+```
+
+That job is not a required check. It runs on a hosted runner so it can
+start while the private pool is full of queued superseded runs, then
+cancels queued attribution runs for older heads of this pull request.
+
 ### changelog-fragments.yml — one fragment per pull request
 
 Concurrent pull requests used to insert bullets under the same
@@ -181,6 +211,25 @@ python3 -I /tmp/changelog-fragments.py render --version 1.5.0 --date 2026-10-25
 ```
 
 Use the same `--format`, `--extra-sections`, `--allow-initial-release`, and `--preserve-history` options for check, render, and compile. Calendar and rolling formats omit `--version` and archive by `--date`. One compile owns each archive heading; two release-finalize PRs for the same version or day are not independent.
+
+#### Committed snapshots
+
+`check --base` names the committed revisions used by the entry check and the
+lossless archive check. `--head` defaults to `HEAD`. After rebinding a lagged
+merge commit, the output names those two SHAs. The lossless archive check
+reads `git show <head>:CHANGELOG.md`. Structure checks, and the comparison
+that looks for a deleted release heading, still read the changelog in the
+worktree.
+
+An uncommitted wording edit is not part of the entry or lossless comparison.
+That part of the command can pass against the previous commit, and the same
+edit fails after it is committed. The checker does not reject a dirty
+worktree.
+
+Qualify the committed head before publication. `git status` should be clean
+and `git rev-parse HEAD` should be the commit you intend to publish. A local
+pass of the entry check is evidence about that commit, not about uncommitted
+edits.
 
 #### Audited archive corrections
 
@@ -322,6 +371,15 @@ jobs:
   operator-terms:
     uses: Wilkes-Liberty/shared-ci/.github/workflows/operator-terms.yml@v1
 ```
+
+Keep this caller free of the cancellation job for the same reason as
+attribution: a shared concurrency group cannot drain itself. Extend the
+separate freshness workflow's triggers with the comment and review events
+above so a new comment is not what gets cancelled. Comment and review
+deliveries stay queued and scan, including one that still names an older
+head. Queued `pull_request` runs for a head the pull request has left are
+cancelled. `operator-terms.yml` stays on its configured runner. This
+repository's reference caller is `.github/workflows/policy-freshness.yml`.
 
 A caller pinned at `@v1` runs today's check until the alias is moved. Do not
 adopt new behaviour in a consuming repository until `v1` points at a release

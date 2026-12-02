@@ -1,0 +1,62 @@
+name: Cancel superseded policy runs
+
+# Bounds the queue of attribution and agent-perspective runs for heads the
+# pull request has already left (shared-ci#47).
+#
+# This job is not a required check. It does not remove the head SHA from a
+# concurrency group, it does not set cancel-in-progress, and it does not
+# move attribution, changelog, or agent-perspective work onto hosted
+# runners. Those scans keep their existing runner selection.
+#
+# The coordinator itself uses a hosted runner on purpose. A private pool
+# that is full of queued superseded runs cannot spare a runner to drain
+# that queue. The job only calls the Actions API. It does not check out
+# pull-request code.
+#
+# Queued or waiting policy runs for an older head of this pull request are
+# cancelled. In-progress runs, same-head duplicates, comment and review
+# deliveries, other branches, and other workflows are left alone. A missing
+# permission or a metadata failure is a warning, not a failed policy check.
+# Callers adopt this only after v1 contains it. Until then their existing
+# concurrency settings are unchanged.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Pull request number whose older queued policy runs may be cancelled.
+        type: string
+        required: true
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  cancel:
+    name: Cancel superseded policy runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel queued runs for older heads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          OWN_RUN: ${{ github.run_id }}
+          SOURCE_REPO: Wilkes-Liberty/shared-ci
+          SCRIPTS_REF: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCRIPTS_REF}" ]; then
+            echo "::warning::job.workflow_sha is empty; superseded-run cancellation skipped."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/trusted"
+          script="$RUNNER_TEMP/trusted/cancel-superseded-runs.py"
+          if ! gh api "repos/${SOURCE_REPO}/contents/.github/scripts/cancel-superseded-runs.py?ref=${SCRIPTS_REF}" \
+              -H "Accept: application/vnd.github.raw" > "$script" || ! [ -s "$script" ]; then
+            echo "::warning::could not fetch the cancellation script; skipped."
+            exit 0
+          fi
+          python3 -I "$script"
