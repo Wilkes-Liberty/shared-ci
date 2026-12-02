@@ -153,5 +153,18 @@ class FetchPrHeadTest(unittest.TestCase):
         self.assertIn("does not match fresh pull request head", result.stderr)
 
 
+class FetchWorkflowTest(unittest.TestCase):
+    def test_helper_is_required_from_the_trusted_ref(self):
+        text = (ROOT / ".github" / "workflows" / "attribution.yml").read_text(encoding="utf-8")
+        download = text.split("- name: Fetch the trusted scripts", 1)[1].split("- name:", 1)[0]
+        fetch = text.split("- name: Fetch the PR head", 1)[1].split("- name:", 1)[0]
+        self.assertIn("steps.mode.outputs.scripts_ref", download)
+        self.assertIn("fetch-pr-head.py", download)
+        self.assertNotIn("github.event.pull_request.head.sha", download)
+        self.assertIn('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}', fetch)
+        self.assertIn('python3 -I "$RUNNER_TEMP/trusted/fetch-pr-head.py"', fetch)
+        self.assertNotIn("refs/pull/${PR}/head", fetch)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
