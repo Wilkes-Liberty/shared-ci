@@ -1016,5 +1016,46 @@ class HistoryCorrectionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class CommittedSnapshotTest(unittest.TestCase):
+    """Local qualification names the commits it read, not the dirty worktree.
+
+    shared-ci#48. An uncommitted archive edit must not count as the snapshot,
+    and a dirty tree must not be rejected on its own.
+    """
+
+    def setUp(self):
+        self.box = Sandbox()
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def test_dirty_archive_edit_does_not_change_the_validated_head(self):
+        self.box.write("CHANGELOG.md", BASE)
+        self.box.write("changelog.d/48-note.md", fragment("Fixed", "Committed wording."))
+        base = self.box.commit_all("pending fragment")
+        compiled = self.box.run("compile", "--version", "1.4.0", "--date", "2026-10-07")
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        head = self.box.commit_all("compile")
+        path = self.box.repo / "CHANGELOG.md"
+        committed = path.read_text(encoding="utf-8")
+        path.write_text(committed.replace("Committed wording.", "Uncommitted wording."), encoding="utf-8")
+
+        dirty = self.box.run("check", "--base", base, "--enforce-fragments", "--head", "HEAD")
+        self.assertEqual(dirty.returncode, 0, dirty.stdout + dirty.stderr)
+        self.assertIn(f"comparison revisions: base {base} head {head}", dirty.stdout)
+        self.assertIn("entry and lossless checks read those commits", dirty.stdout)
+        self.assertIn("deleted-heading checks read the worktree changelog", dirty.stdout)
+        self.assertNotIn("Uncommitted wording.", dirty.stdout + dirty.stderr)
+        self.assertIn("Uncommitted wording.", path.read_text(encoding="utf-8"))
+
+        path.write_text(committed.replace("Committed wording.", "Committed replacement."), encoding="utf-8")
+        revised = self.box.commit_all("wording change")
+        rejected = self.box.run("check", "--base", base, "--enforce-fragments")
+        self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+        self.assertIn(f"comparison revisions: base {base} head {revised}", rejected.stdout)
+        self.assertIn("lossless compiler output", rejected.stdout)
+        self.assertNotIn("Uncommitted wording.", rejected.stdout + rejected.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
