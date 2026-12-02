@@ -811,6 +811,126 @@ def correction_transaction(
         return False, ["invalid history correction transaction; check intent, hashes, paths and unchanged history"]
 
 
+PENDING_CORRECTIONS_DIR = "changelog.pending-corrections"
+PENDING_ERROR = (
+    "invalid pending fragment correction; check intent, hashes, paths and unchanged history"
+)
+
+
+def pending_manifest(raw: bytes, fragments: str) -> dict:
+    """Validate a pending-note correction without echoing rejected values."""
+    if len(raw) > 65536:
+        raise ValueError("pending correction manifest exceeds the size limit")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+    except (ValueError, UnicodeError):
+        raise ValueError("invalid pending correction manifest JSON") from None
+    fields = {"schema", "reason", "fragment", "before_sha256", "after_sha256"}
+    if not isinstance(data, dict) or set(data) != fields:
+        raise ValueError("invalid pending correction manifest fields")
+    if type(data["schema"]) is not int or data["schema"] != 1:
+        raise ValueError("unsupported pending correction manifest schema")
+    if data["reason"] != "pending-note-correction":
+        raise ValueError("unsupported pending correction reason code")
+    fragment = data["fragment"]
+    if (not isinstance(fragment, str) or not correction_path(fragment)
+            or not is_fragment_path(fragment, fragments)):
+        raise ValueError("invalid pending correction fragment path")
+    if not re.fullmatch(r"[0-9]+-[A-Za-z0-9._-]+\.md", Path(fragment).name):
+        raise ValueError("pending correction fragment must use a public numeric issue identifier")
+    hashes = [data["before_sha256"], data["after_sha256"]]
+    if any(not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
+           for value in hashes):
+        raise ValueError("invalid pending correction fragment hash")
+    if hashes[0] == hashes[1]:
+        raise ValueError("pending correction hashes must describe a change")
+    return data
+
+
+def _tree_files(tree: dict[str, tuple[str, str]], prefix: str) -> dict[str, tuple[str, str]]:
+    root = prefix + "/"
+    return {path: value for path, value in tree.items() if path.startswith(root)}
+
+
+def pending_correction_transaction(
+    cwd: Path, base: str, head: str, changelog: str, fragments: str,
+    allowed: list[str], enabled: bool,
+) -> tuple[bool, list[str]]:
+    """Accept one manifested edit of an existing pending fragment.
+
+    Released history, the changelog bytes, unrelated fragments and existing
+    manifests stay put. This is not an archive correction and not a release
+    compile. Diagnostics do not echo fragment text.
+
+    With the feature off and no pending manifest in either snapshot, return
+    before the transaction path rules. Callers that still pass a trailing
+    slash, such as ``--fragments changelog.d/``, keep the historical check.
+    """
+    try:
+        if not enabled:
+            old_audit = correction_tree(cwd, base, [PENDING_CORRECTIONS_DIR])
+            new_audit = correction_tree(cwd, head, [PENDING_CORRECTIONS_DIR])
+            if not old_audit and not new_audit:
+                return False, []
+        paths = [changelog, fragments, PENDING_CORRECTIONS_DIR, CORRECTIONS_DIR]
+        if not all(correction_path(path) for path in paths):
+            raise ValueError("pending correction comparison requires normalized paths")
+        old_tree = correction_tree(cwd, base, paths)
+        new_tree = correction_tree(cwd, head, paths)
+        prefix = PENDING_CORRECTIONS_DIR + "/"
+        old_manifests = _tree_files(old_tree, PENDING_CORRECTIONS_DIR)
+        new_manifests = _tree_files(new_tree, PENDING_CORRECTIONS_DIR)
+        if PENDING_CORRECTIONS_DIR in old_tree or PENDING_CORRECTIONS_DIR in new_tree:
+            raise ValueError("pending correction manifests require a real directory")
+        if any(new_manifests.get(path) != value for path, value in old_manifests.items()):
+            raise ValueError("existing pending correction manifests are immutable")
+        added = set(new_manifests) - set(old_manifests)
+        if not enabled:
+            if added:
+                raise ValueError("pending fragment corrections require explicit opt-in")
+            return False, []
+        if not added:
+            return False, []
+        if len(added) != 1:
+            raise ValueError("a pending correction adds exactly one manifest")
+        manifest_path = next(iter(added))
+        manifest_name = manifest_path[len(prefix):]
+        if CORRECTION_NAME.fullmatch(manifest_name) is None:
+            raise ValueError("invalid pending correction manifest filename")
+        manifest = pending_manifest(
+            correction_file(cwd, manifest_path, new_manifests[manifest_path]), fragments
+        )
+        fragment = manifest["fragment"]
+        if changelog not in old_tree or changelog not in new_tree:
+            raise ValueError("pending correction needs an existing changelog")
+        if old_tree[changelog][0] not in {"100644", "100755"} or new_tree[changelog] != old_tree[changelog]:
+            raise ValueError("pending correction cannot change the changelog")
+        if _tree_files(old_tree, CORRECTIONS_DIR) != _tree_files(new_tree, CORRECTIONS_DIR):
+            raise ValueError("pending correction cannot include an archive correction")
+        old_fragments = _tree_files(old_tree, fragments)
+        new_fragments = _tree_files(new_tree, fragments)
+        if fragment not in old_fragments or fragment not in new_fragments:
+            raise ValueError("pending correction must edit one existing fragment")
+        if set(old_fragments) != set(new_fragments):
+            raise ValueError("pending correction cannot add or delete fragments")
+        changed = [path for path in old_fragments if old_fragments[path] != new_fragments[path]]
+        if changed != [fragment]:
+            raise ValueError("pending correction cannot modify unrelated fragments")
+        if old_fragments[fragment][0] not in {"100644", "100755"}:
+            raise ValueError("pending correction inputs must not be symlinks")
+        before = raw_git(cwd, ["cat-file", "blob", old_fragments[fragment][1]])
+        after = correction_file(cwd, fragment, new_fragments[fragment])
+        if hashlib.sha256(before).hexdigest() != manifest["before_sha256"]:
+            raise ValueError("pending correction before-hash does not match the base fragment")
+        if hashlib.sha256(after).hexdigest() != manifest["after_sha256"]:
+            raise ValueError("pending correction after-hash does not match the head fragment")
+        if isinstance(parse_fragment_text(after.decode("utf-8"), Path(fragment).name, allowed), str):
+            raise ValueError("malformed pending fragment")
+        return True, []
+    except (ValueError, UnicodeError, OSError):
+        return False, [PENDING_ERROR]
+
+
 def partition_unreleased(
     body: str, allowed: list[str]
 ) -> tuple[str, dict[str, str]] | str:
@@ -967,7 +1087,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     errors = structure_errors(text, allowed, args.format, args.allow_initial_release, args.preserve_history)
     _found, fragment_errors = load_fragments(fragments, allowed)
-    errors.extend(fragment_errors)
 
     if args.base:
         cwd = Path.cwd()
@@ -1001,16 +1120,32 @@ def cmd_check(args: argparse.Namespace) -> int:
             args.format, args.allow_history_corrections,
         )
         errors.extend(correction_errors)
+        pending, pending_errors = pending_correction_transaction(
+            cwd, base, head, args.changelog, args.fragments, allowed,
+            args.allow_pending_corrections,
+        )
+        if pending_errors:
+            # load_fragments quotes front-matter lines. A rejected pending
+            # transaction, including a missing opt-in, reports only the
+            # generic failure so that text stays out of the CI log.
+            return emit(pending_errors)
+        errors.extend(fragment_errors)
+        if correction and pending:
+            errors.append(PENDING_ERROR)
         if args.require_entry or args.enforce_fragments:
             errors.extend(
                 entry_errors(cwd, base, head, args.changelog, args.fragments,
                              allowed, args.format, args.require_entry, args.allow_initial_release,
-                             args.preserve_history, correction)
+                             args.preserve_history, correction or pending)
             )
-    elif args.require_entry or args.enforce_fragments or args.allow_history_corrections:
-        option = "--allow-history-corrections" if args.allow_history_corrections else "--require-entry"
-        print(f"error: {option} needs --base", file=sys.stderr)
-        return 2
+    else:
+        errors.extend(fragment_errors)
+        if args.require_entry or args.enforce_fragments or args.allow_history_corrections or args.allow_pending_corrections:
+            option = "--allow-pending-corrections" if args.allow_pending_corrections else (
+                "--allow-history-corrections" if args.allow_history_corrections else "--require-entry"
+            )
+            print(f"error: {option} needs --base", file=sys.stderr)
+            return 2
 
     return emit(errors, "Changelog fragments OK.")
 
@@ -1122,6 +1257,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="validate pending sections without reformatting existing archives")
     check.add_argument("--allow-history-corrections", action="store_true",
                        help="accept a hash-manifested correction transaction; requires --base")
+    check.add_argument("--allow-pending-corrections", action="store_true",
+                       help="accept one manifested edit of an existing pending fragment; requires --base")
     check.set_defaults(func=cmd_check)
 
     for command in ("compile", "render"):

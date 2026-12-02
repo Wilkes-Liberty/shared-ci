@@ -99,7 +99,7 @@ class HistoryCorrectionWorkflowTest(unittest.TestCase):
                                PUSH_BEFORE=base, PR_HEAD=box.git("rev-parse", "HEAD").stdout.strip(),
                                CHANGELOG="CHANGELOG.md", FRAGMENTS="changelog.d", EXTRA="",
                                FORMAT="versioned", INITIAL="false", PRESERVE="true",
-                               ENFORCE="true", RUNNER_TEMP=str(runtime))
+                               ENFORCE="true", PENDING="false", RUNNER_TEMP=str(runtime))
                     for enabled, expected in (("false", 1), ("true", 0)):
                         env["CORRECTIONS"] = enabled
                         result = subprocess.run(["bash", "-c", script], env=env, cwd=box.repo,

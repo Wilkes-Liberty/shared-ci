@@ -93,6 +93,10 @@ on:
         description: Accept an explicit immutable hash-manifested archive correction with one fragment.
         type: boolean
         default: false
+      allow-pending-corrections:
+        description: Accept one manifested edit of an existing pending fragment. Default off.
+        type: boolean
+        default: false
       enforce-fragments:
         description: Reject direct changelog edits even when an entry is optional.
         type: boolean
@@ -199,6 +203,7 @@ jobs:
           INITIAL: ${{ inputs.allow-initial-release }}
           PRESERVE: ${{ inputs.preserve-history }}
           CORRECTIONS: ${{ inputs.allow-history-corrections }}
+          PENDING: ${{ inputs.allow-pending-corrections }}
         run: |
           set -euo pipefail
           args=(python3 -I "$RUNNER_TEMP/trusted/changelog-fragments.py" check
@@ -209,6 +214,7 @@ jobs:
           if [ "$INITIAL" = true ]; then args+=(--allow-initial-release); fi
           if [ "$PRESERVE" = true ]; then args+=(--preserve-history); fi
           if [ "$CORRECTIONS" = true ]; then args+=(--allow-history-corrections); fi
+          if [ "$PENDING" = true ]; then args+=(--allow-pending-corrections); fi
           "${args[@]}"
 
 
@@ -254,6 +260,7 @@ jobs:
           INITIAL: ${{ inputs.allow-initial-release }}
           PRESERVE: ${{ inputs.preserve-history }}
           CORRECTIONS: ${{ inputs.allow-history-corrections }}
+          PENDING: ${{ inputs.allow-pending-corrections }}
         run: |
           set -euo pipefail
           BASE="${PR_BASE:-${PUSH_BEFORE:-}}"
@@ -266,6 +273,7 @@ jobs:
           if [ "$INITIAL" = true ]; then args+=(--allow-initial-release); fi
           if [ "$PRESERVE" = true ]; then args+=(--preserve-history); fi
           if [ "$CORRECTIONS" = true ]; then args+=(--allow-history-corrections); fi
+          if [ "$PENDING" = true ]; then args+=(--allow-pending-corrections); fi
           # `before` is all zeros on a branch's first push; nothing to diff.
           # PR_HEAD lets the checker prefer the merge commit's first parent
           # when the event base SHA has lagged behind that merge.
