@@ -97,6 +97,10 @@ on:
         description: Accept one manifested edit of an existing pending fragment. Default off.
         type: boolean
         default: false
+      allow-inherited-fragments:
+        description: Exclude unchanged default-branch ancestor fragments from the new-entry count.
+        type: boolean
+        default: false
       enforce-fragments:
         description: Reject direct changelog edits even when an entry is optional.
         type: boolean
@@ -170,6 +174,23 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve inherited fragment baseline
+        if: inputs.allow-inherited-fragments && github.event_name == 'pull_request' && steps.policy.outputs.required == 'true'
+        id: inherited
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits" --method GET \
+            -f "sha=$branch" -f per_page=1 --jq '.[0].sha')
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::cannot verify the default-branch commit"
+            exit 1
+          fi
+          git fetch --no-tags origin "$sha"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
       - name: Fetch the trusted script
         if: steps.policy.outputs.required == 'true'
         env:
@@ -202,6 +223,7 @@ jobs:
           FORMAT: ${{ inputs.changelog-format }}
           INITIAL: ${{ inputs.allow-initial-release }}
           PRESERVE: ${{ inputs.preserve-history }}
+          INHERITED: ${{ steps.inherited.outputs.sha }}
           CORRECTIONS: ${{ inputs.allow-history-corrections }}
           PENDING: ${{ inputs.allow-pending-corrections }}
         run: |
@@ -211,6 +233,7 @@ jobs:
             --extra-sections "$EXTRA" --format "$FORMAT"
             --require-entry --base "$BASE")
           if [ -n "$PR_HEAD" ]; then args+=(--pr-head "$PR_HEAD"); fi
+          if [ -n "${INHERITED:-}" ]; then args+=(--inherited-from "$INHERITED"); fi
           if [ "$INITIAL" = true ]; then args+=(--allow-initial-release); fi
           if [ "$PRESERVE" = true ]; then args+=(--preserve-history); fi
           if [ "$CORRECTIONS" = true ]; then args+=(--allow-history-corrections); fi
@@ -226,6 +249,23 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Resolve inherited fragment baseline
+        if: inputs.allow-inherited-fragments && github.event_name == 'pull_request'
+        id: inherited
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits" --method GET \
+            -f "sha=$branch" -f per_page=1 --jq '.[0].sha')
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::cannot verify the default-branch commit"
+            exit 1
+          fi
+          git fetch --no-tags origin "$sha"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Fetch the trusted script
         env:
@@ -259,6 +299,7 @@ jobs:
           FORMAT: ${{ inputs.changelog-format }}
           INITIAL: ${{ inputs.allow-initial-release }}
           PRESERVE: ${{ inputs.preserve-history }}
+          INHERITED: ${{ steps.inherited.outputs.sha }}
           CORRECTIONS: ${{ inputs.allow-history-corrections }}
           PENDING: ${{ inputs.allow-pending-corrections }}
         run: |
@@ -270,6 +311,7 @@ jobs:
             --fragments "$FRAGMENTS"
             --extra-sections "$EXTRA" --format "$FORMAT"
           )
+          if [ -n "${INHERITED:-}" ]; then args+=(--inherited-from "$INHERITED"); fi
           if [ "$INITIAL" = true ]; then args+=(--allow-initial-release); fi
           if [ "$PRESERVE" = true ]; then args+=(--preserve-history); fi
           if [ "$CORRECTIONS" = true ]; then args+=(--allow-history-corrections); fi

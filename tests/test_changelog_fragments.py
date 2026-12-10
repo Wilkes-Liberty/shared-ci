@@ -1241,5 +1241,74 @@ class CommittedSnapshotTest(unittest.TestCase):
         self.assertNotIn("Uncommitted wording.", rejected.stdout + rejected.stderr)
 
 
+
+
+class InheritedFragmentsTest(unittest.TestCase):
+    def setUp(self):
+        self.box = Sandbox()
+        self.box.write("CHANGELOG.md", BASE)
+        self.base = self.box.commit_all("maintenance baseline")
+        self.box.write("changelog.d/20-inherited.md", fragment("Fixed", "Upstream fix."))
+        self.upstream = self.box.commit_all("default branch fix")
+        self.box.write("changelog.d/21-new.md", fragment("Changed", "Integration change."))
+        self.head = self.box.commit_all("new change")
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def check(self, upstream=None, *extra):
+        return self.box.run("check", "--base", self.base, "--require-entry",
+                            "--inherited-from", upstream or self.upstream, *extra)
+
+    def test_identical_imports_allow_one_new_entry_only_when_opted_in(self):
+        ordinary = self.box.run("check", "--base", self.base, "--require-entry")
+        self.assertEqual(ordinary.returncode, 1)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.box.write("changelog.d/22-extra.md", fragment("Changed", "Extra."))
+        self.box.commit_all("extra entry")
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_changed_import_is_not_exempt(self):
+        self.box.write("changelog.d/20-inherited.md", fragment("Fixed", "Changed import."))
+        self.box.commit_all("rewrite import")
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_import_alone_does_not_supply_new_entry(self):
+        self.box.git("checkout", "--detach", self.upstream)
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_unmerged_baseline_is_refused_even_in_synthetic_merge(self):
+        self.box.git("checkout", "-b", "other", self.base)
+        self.box.write("unrelated.txt", "not imported")
+        other = self.box.commit_all("divergent default branch")
+        self.box.git("merge", "--no-ff", self.head, "-m", "synthetic merge")
+        result = self.check(other, "--pr-head", self.head)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ancestor", result.stdout)
+
+    def test_archive_and_fragment_structure_remain_enforced(self):
+        self.box.write("CHANGELOG.md", BASE.replace("baseline that", "changed baseline that"))
+        self.box.commit_all("rewrite archive")
+        self.assertEqual(self.check().returncode, 1)
+        self.box.git("checkout", self.head, "--", "CHANGELOG.md")
+        self.box.write("changelog.d/20-inherited.md", "invalid fragment")
+        self.box.commit_all("invalid import")
+        self.assertEqual(self.check().returncode, 1)
+
+    def test_dropped_import_is_not_hidden_by_old_pr_base(self):
+        (self.box.repo / "changelog.d/20-inherited.md").unlink()
+        self.box.commit_all("drop imported note")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+
+    def test_changed_import_cannot_substitute_for_new_entry(self):
+        (self.box.repo / "changelog.d/21-new.md").unlink()
+        self.box.write("changelog.d/20-inherited.md", fragment("Fixed", "Changed upstream note."))
+        self.box.commit_all("rewrite instead of new entry")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

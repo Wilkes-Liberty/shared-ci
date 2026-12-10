@@ -487,6 +487,7 @@ def entry_errors(
     allow_initial: bool = False,
     preserve_history: bool = False,
     correction: bool = False,
+    inherited_from: str | None = None,
 ) -> list[str]:
     if correction:
         return []
@@ -521,8 +522,23 @@ def entry_errors(
         elif is_fragment_path(path, fragments):
             other.append(f"{status} {path}")
 
+    # Only the entry count changes. Imported files still pass the ordinary
+    # fragment, diff and history checks; imported notes must stay intact.
+    novel = added
+    if inherited_from:
+        imported = git(["diff", "--name-only", "--diff-filter=A", "-z",
+                        f"{base}...{inherited_from}", "--", fragments], cwd)
+        if imported.returncode:
+            return ["could not read inherited fragment changes"]
+        for path in imported.stdout.split("\0"):
+            if (is_fragment_path(path, fragments)
+                    and show_file(cwd, inherited_from, path) != show_file(cwd, head, path)):
+                return ["imported default-branch fragments must remain unchanged"]
+        novel = [path for path in added
+                 if show_file(cwd, inherited_from, path) is None
+                 or show_file(cwd, inherited_from, path) != show_file(cwd, head, path)]
     fragment_only = (
-        len(added) == 1 and not deleted and not other and not changelog_changed
+        len(novel) == 1 and not deleted and not other and not changelog_changed
     )
     if fragment_only or (not required and not added and not deleted and not other and not changelog_changed):
         return []
@@ -1092,6 +1108,15 @@ def cmd_check(args: argparse.Namespace) -> int:
         cwd = Path.cwd()
         head = args.head or "HEAD"
         base = comparison_base(cwd, args.base, head, args.pr_head)
+        if args.inherited_from:
+            # The workflow supplies this SHA from the base repository API.
+            # A synthetic merge can contain newer base commits that the PR
+            # itself never imported, so ancestry must use the actual PR tip.
+            if (not re.fullmatch(r"[0-9a-f]{40}", args.inherited_from)
+                    or git(["merge-base", "--is-ancestor", args.inherited_from,
+                            args.pr_head or head], cwd).returncode != 0):
+                print("::error::inherited default-branch commit must be an ancestor of the PR head")
+                return 1
         resolved_base = rev_parse(cwd, base)
         resolved_head = rev_parse(cwd, head)
         if resolved_base and resolved_head:
@@ -1136,11 +1161,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             errors.extend(
                 entry_errors(cwd, base, head, args.changelog, args.fragments,
                              allowed, args.format, args.require_entry, args.allow_initial_release,
-                             args.preserve_history, correction or pending)
+                             args.preserve_history, correction or pending, args.inherited_from)
             )
     else:
         errors.extend(fragment_errors)
-        if args.require_entry or args.enforce_fragments or args.allow_history_corrections or args.allow_pending_corrections:
+        if args.inherited_from or args.require_entry or args.enforce_fragments or args.allow_history_corrections or args.allow_pending_corrections:
             option = "--allow-pending-corrections" if args.allow_pending_corrections else (
                 "--allow-history-corrections" if args.allow_history_corrections else "--require-entry"
             )
@@ -1249,6 +1274,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="comma-separated ### headings allowed after the Keep a Changelog six",
     )
+    check.add_argument("--inherited-from",
+                       help="trusted default-branch ancestor SHA whose unchanged fragments are imported")
     check.add_argument("--enforce-fragments", action="store_true",
                        help="reject shared changelog edits even when no entry is required")
     check.add_argument("--format", choices=("versioned", "calendar", "rolling"), default="versioned")
