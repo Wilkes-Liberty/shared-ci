@@ -196,6 +196,7 @@ Set `enforce-fragments: true` after adoption to reject direct edits to the share
 | --- | --- | --- |
 | `entry-policy` | `opt-in` | `required` preserves a repository's existing require-by-default policy. |
 | `exemption-label` | `no-changelog` | Entry exemption when policy is `required`. Dependabot stays exempt. |
+| `allow-inherited-fragments` | `false` | For integration PRs, exclude byte-identical default-branch ancestor fragments from the new-entry count. |
 | `enforce-fragments` | `false` | After adoption, disallow ordinary edits to the shared changelog. |
 | `changelog-format` | `versioned` | `calendar` uses dated archives; `rolling` also accepts bare `## Unreleased`. |
 | `allow-initial-release` | `false` | Permit a versioned project with no published release yet. |
@@ -530,3 +531,21 @@ repointed by hand when that happens.
 - Changes land by pull request. The test suite
   (`python3 -m unittest discover -s tests`) must pass, and this repository's
   own pull requests are subject to the attribution check like everyone else's.
+
+
+### Integration branches and inherited fragments
+
+An older integration branch may import pending fragments already on the default
+branch. Opt in with `allow-inherited-fragments: true` to retain those files while
+requiring one new fragment for the integration. The workflow independently reads
+the base repository's default-branch SHA through the GitHub API and fetches that
+commit. The checker requires it to be an ancestor of the actual PR head, not just
+the synthetic merge commit. If the default branch advances beyond the imported
+commit, merge it into the PR branch before retrying.
+
+Only added files with identical contents at the same path are excluded from the
+new-entry count. Every fragment imported from that ancestor must remain intact.
+Changed imports, deleted notes, archive edits and malformed
+fragments retain their existing checks. The local equivalent is
+`check --require-entry --base <base> --pr-head <tip> --inherited-from <trusted-sha>`;
+local callers are responsible for obtaining that SHA from a trusted source.
