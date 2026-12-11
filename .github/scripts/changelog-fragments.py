@@ -81,6 +81,10 @@ CONFLICT_MARKER = re.compile(r"^(?:<{7,}|={7,}|>{7,}|\|{7,})(?:[ \t].*)?$", re.M
 H3 = re.compile(r"^### (.+?)\s*$", re.M)
 HEADING_LINE = re.compile(r"^#{2,3} ", re.M)
 EXTRA_NAME = re.compile(r"^[A-Z][A-Za-z0-9]*$")
+# YAML mapping keys only, used to tell a second front-matter block from
+# a thematic break that happens to sit next to prose containing a colon.
+FRONT_MATTER_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def escape(text: str) -> str:
@@ -249,7 +253,88 @@ def parse_fragment_text(text: str, name: str, allowed: list[str]) -> tuple[str, 
             f"{name} body contains a markdown heading; "
             "the compile step writes the headings"
         )
+    extra = extra_front_matter_error(lines, name, close_at + 1)
+    if extra is not None:
+        return extra
     return section, body.strip("\n")
+
+
+def _fence_marker(line: str) -> str | None:
+    match = FENCE_OPEN.match(line)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def _closes_fence(line: str, fence: str) -> bool:
+    char = fence[0]
+    match = re.match(rf"^ {{0,3}}({re.escape(char)}{{{len(fence)},}})\s*$", line)
+    return match is not None
+
+
+def _is_front_matter_field(line: str) -> bool:
+    if ":" not in line:
+        return False
+    key, _value = line.split(":", 1)
+    key = key.strip()
+    return bool(key) and FRONT_MATTER_KEY.fullmatch(key) is not None
+
+
+def extra_front_matter_error(
+    lines: list[str], name: str, body_start: int
+) -> str | None:
+    """Reject a second YAML front-matter block in the fragment body.
+
+    ``compile`` takes every line after the first closing ``---`` as note
+    text, so a pasted second ``---`` / ``key: value`` / ``---`` block
+    lands in the published changelog as literal fences. That is the
+    shape this scan rejects, naming the file and the opening line.
+
+    A markdown thematic break (a lone ``---``, or ``---`` around prose
+    that is not YAML ``key: value``) is not a second block. A fenced
+    `` ``` `` / ``~~~`` sample that quotes front matter is skipped, so
+    a fragment may document the format. Keys must look like YAML
+    identifiers (``section``, not ``See also``) so a colon in ordinary
+    prose between two horizontal rules is not a false match.
+    """
+    fence: str | None = None
+    index = body_start
+    while index < len(lines):
+        line = lines[index]
+        if fence is None:
+            marker = _fence_marker(line)
+            if marker is not None:
+                fence = marker
+                index += 1
+                continue
+            if line.strip() == "---":
+                keys = 0
+                look = index + 1
+                while look < len(lines):
+                    inner = lines[look]
+                    if _fence_marker(inner) is not None:
+                        break
+                    if inner.strip() == "---":
+                        if keys >= 1:
+                            return (
+                                f"{name} body contains a second front matter "
+                                f"block starting at line {index + 1}; "
+                                "put each note in its own fragment"
+                            )
+                        break
+                    if not inner.strip():
+                        look += 1
+                        continue
+                    if _is_front_matter_field(inner):
+                        keys += 1
+                        look += 1
+                        continue
+                    break
+        else:
+            if _closes_fence(line, fence):
+                fence = None
+        index += 1
+    return None
 
 
 def render_bullet(body: str) -> str:
