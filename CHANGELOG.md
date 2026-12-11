@@ -4,6 +4,31 @@ All notable changes to shared-ci. One entry per merged PR.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-10
+
+### Added
+- Add a trusted helper that fetches a missing virtual pull-request head from
+  the same repository only when that object matches fresh head metadata and
+  the event SHA. A fork head is not fetched.
+- Add an opt-in coordinator that cancels queued attribution and
+  agent-perspective runs for heads a pull request has left. Same-head
+  duplicates, in-progress runs, comment scans and the required current-head
+  check stay. Those scans keep their configured runners.
+- Add a default-off pending-fragment correction. One new hash manifest may
+  change exactly one existing changelog fragment. Released history, unrelated
+  fragments, ordinary fragment rules and lossless compilation stay in place.
+
+### Fixed
+- Attribution fetches a missing virtual pull-request head with the trusted
+  helper. The helper is read from the trusted scripts ref, and the workflow
+  token is passed to the metadata request. A fork head is not fetched, and
+  the scan is not skipped.
+- Name the committed base and head SHAs used by changelog entry and lossless
+  checks. Structure and deleted-heading checks still read the worktree. An
+  uncommitted archive edit is not part of the entry comparison, and a dirty
+  worktree is not itself a failure.
+- Allow integration pull requests to retain unchanged fragments from a verified default-branch ancestor while requiring one new entry and preserving existing changelog checks.
+
 ## [1.9.0] - 2026-11-12
 
 ### Added
