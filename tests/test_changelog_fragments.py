@@ -227,6 +227,110 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class SecondFrontMatterTest(unittest.TestCase):
+    """A second YAML front-matter block in the body is a finding (shared-ci#57).
+
+    The compiler treats everything after the first closing ``---`` as note
+    text, so a pasted second block becomes literal fences in the published
+    section. ``check`` must reject that shape when the fragment is added.
+    A thematic break or a fenced sample that quotes front matter is not
+    that shape.
+    """
+
+    def setUp(self):
+        self.box = Sandbox()
+        self.box.write("CHANGELOG.md", BASE)
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def test_two_front_matter_blocks_are_rejected_with_file_and_line(self):
+        self.box.write(
+            "changelog.d/57-two-blocks.md",
+            "---\nsection: Added\n---\n"
+            "- First note.\n\n"
+            "---\nsection: Added\n---\n"
+            "- Second note.\n",
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("57-two-blocks.md", result.stdout)
+        self.assertIn("line 6", result.stdout)
+        self.assertIn("second front matter", result.stdout)
+
+    def test_single_front_matter_block_still_passes(self):
+        self.box.write(
+            "changelog.d/57-one-block.md",
+            fragment("Added", "- A single note."),
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_thematic_break_in_body_is_not_a_second_front_matter_block(self):
+        self.box.write(
+            "changelog.d/57-thematic-break.md",
+            fragment(
+                "Added",
+                "- First note.\n\n---\n\n- Second note, after a horizontal rule.",
+            ),
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_prose_with_a_colon_between_thematic_breaks_is_not_front_matter(self):
+        """Keys must look like YAML identifiers; 'See also: …' is prose."""
+        self.box.write(
+            "changelog.d/57-colon-prose.md",
+            fragment(
+                "Fixed",
+                "- Intro.\n\n---\n\nSee also: the operator handbook.\n\n---\n\n- Outro.",
+            ),
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fenced_front_matter_sample_is_not_a_second_block(self):
+        self.box.write(
+            "changelog.d/57-fenced-sample.md",
+            fragment(
+                "Added",
+                "Show a fragment:\n\n"
+                "```markdown\n"
+                "---\n"
+                "section: Added\n"
+                "---\n"
+                "- Example note.\n"
+                "```\n",
+            ),
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_second_block_after_a_fenced_sample_is_still_rejected(self):
+        self.box.write(
+            "changelog.d/57-fence-then-block.md",
+            fragment(
+                "Added",
+                "Show a fragment:\n\n"
+                "```markdown\n"
+                "---\n"
+                "section: Added\n"
+                "---\n"
+                "```\n\n"
+                "- Real note.\n\n"
+                "---\n"
+                "section: Added\n"
+                "---\n"
+                "- Accidental second note.",
+            ),
+        )
+        result = self.box.run("check")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("57-fence-then-block.md", result.stdout)
+        self.assertIn("second front matter", result.stdout)
+        self.assertIn("line 14", result.stdout)
+
+
 class CompileTest(unittest.TestCase):
     def setUp(self):
         self.box = Sandbox()
