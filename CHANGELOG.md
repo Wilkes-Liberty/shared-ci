@@ -4,6 +4,13 @@ All notable changes to shared-ci. One entry per merged PR.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-14
+
+### Added
+- Reject a changelog fragment whose body contains a second YAML front-matter
+  block. A markdown thematic break or a fenced sample that quotes `---` is
+  not that shape. (shared-ci#57)
+
 ## [1.10.0] - 2026-12-10
 
 ### Added
