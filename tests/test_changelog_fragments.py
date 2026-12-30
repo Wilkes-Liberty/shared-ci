@@ -1414,5 +1414,45 @@ class InheritedFragmentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
 
 
+class RejectedPendingTransactionTest(unittest.TestCase):
+    """A rejected pending transaction must report the generic failure.
+
+    An unresolved ``--base`` cannot read the pending-correction snapshots, so
+    the checker treats that as a rejected transaction. After a release compile
+    that path used to crash because ``emit`` was called without its success
+    text.
+    """
+
+    generic = (
+        "invalid pending fragment correction; check intent, hashes, "
+        "paths and unchanged history"
+    )
+
+    def setUp(self):
+        self.box = Sandbox()
+        self.box.write("CHANGELOG.md", BASE)
+        self.box.write("changelog.d/20-note.md", fragment("Fixed", "A pending note."))
+        self.box.commit_all("pending fragment")
+        compiled = self.box.run(
+            "compile", "--version", "0.2.0", "--date", "2026-12-30",
+        )
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        self.box.commit_all("release compile")
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def test_unresolved_base_after_release_compile_reports_generic_failure(self):
+        result = self.box.run(
+            "check", "--enforce-fragments", "--base", "missing-comparison-ref",
+        )
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, combined)
+        self.assertIn(self.generic, combined)
+        self.assertNotIn("TypeError", combined)
+        self.assertNotIn("Traceback", combined)
+        self.assertNotIn("Changelog fragments OK.", combined)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
