@@ -494,6 +494,65 @@ is `action_required` and the triggering workflow is not this readiness
 workflow, so the diagnostic does not loop on its own result. Callers
 pinned at `@v1` pick the diagnostic up after that alias moves.
 
+### post-deploy-jira.yml — close Ready for release tickets after production
+
+A merge can move a DEV ticket to Ready for release. Done requires a verified
+production deploy. Call this workflow from `webcms`, `ui` and
+`wilkesliberty-overlay` after the production health check passes. One short
+hosted job lists commits newly contained in the deployed version, collects
+`DEV-<number>` keys from commit subjects, pull request titles, pull request
+bodies, branch names, and issues those pull requests explicitly close, and
+moves a ticket to Done only when it is currently Ready for release and the
+script finds no outstanding live or acceptance check. A title that only
+resembles a ticket summary is not a match. A pull request that merely
+mentions or relates to a key does not close it. Doubt leaves the ticket open
+and lists it for review.
+
+The same report lists DEV tickets that have been in Ready for release for
+more than 3 days. There is no separate schedule. Dry-run is the default;
+writes need `dry-run: false`. A failed deploy or failed health check changes
+nothing. Running the job again does not duplicate comments or transitions.
+
+Jira credentials are read only from these GitHub secrets:
+
+| Secret | Purpose |
+| --- | --- |
+| `JIRA_BASE_URL` | `https://<site>.atlassian.net` |
+| `JIRA_EMAIL` | Atlassian account email for the API token |
+| `JIRA_API_TOKEN` | API token |
+
+Least Jira permissions: browse DEV issues, add comments, and transition
+issues from Ready for release to Done. Do not grant Jira admin or user
+management. With no secret set, the job reports that it was skipped and
+does not fail the deploy. The workflow token needs `contents: read`,
+`pull-requests: read` and `issues: read`.
+
+Adopt it only after `v1` contains this workflow:
+
+```yaml
+  update-jira:
+    needs: deploy-production
+    if: success()
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    uses: Wilkes-Liberty/shared-ci/.github/workflows/post-deploy-jira.yml@v1
+    with:
+      repository: ${{ github.repository }}
+      previous-version: ${{ needs.deploy-production.outputs.previous-version }}
+      new-version: ${{ needs.deploy-production.outputs.new-version }}
+      deploy-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      dry-run: true
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+```
+
+Do not adopt this caller until a shared-ci release containing the workflow
+is available at `v1`. Leave `dry-run: true` until an operator turns writes on.
+
 ## Versioning
 
 Consumers pin the floating major tag (`@v1`). Exact releases are tagged
