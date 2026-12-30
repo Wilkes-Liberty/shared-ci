@@ -49,7 +49,8 @@ from typing import Any
 
 KEY_RE = re.compile(r"\bDEV-(\d+)\b", re.IGNORECASE)
 CLOSE_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+DEV-(\d+)\b",
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+"
+    r"(?:\[DEV-(\d+)\]\([^)]+\)|DEV-(\d+)\b)",
     re.IGNORECASE,
 )
 CLOSE_ISSUE_RE = re.compile(
@@ -215,7 +216,10 @@ def closing_keys_in(text: str) -> list[str]:
     for match in CLOSE_RE.finditer(blob):
         if _negated_before(blob, match.start()):
             continue
-        key = normalize_key(match.group(1))
+        number = match.group(1) or match.group(2)
+        if not number:
+            continue
+        key = normalize_key(number)
         if key not in seen:
             seen.add(key)
             found.append(key)
@@ -912,6 +916,8 @@ class LiveTransport:
         if self.github_bearer:
             request.add_header("Authorization", f"Bearer {self.github_bearer}")
         body = self._read(request)
+        if isinstance(body, dict) and body.get("errors"):
+            raise RuntimeError("graphql request failed")
         block = (
             (((body or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
             or {}
@@ -960,6 +966,14 @@ class LiveTransport:
                     raise UncertainWrite(f"HTTP {error.code}") from error
                 raise RuntimeError(f"HTTP {error.code}") from error
             except urllib.error.URLError as error:
+                last_error = error
+                if write:
+                    raise UncertainWrite("request failed") from error
+                if attempt < MAX_ATTEMPTS - 1:
+                    time.sleep(retry_delay(None, attempt))
+                    continue
+                raise RuntimeError("request failed") from error
+            except TimeoutError as error:
                 last_error = error
                 if write:
                     raise UncertainWrite("request failed") from error
@@ -1180,6 +1194,13 @@ def keys_closed_by_pull(client: Any, repository: str, pull: dict) -> list[str]:
     body = str(pull.get("body") or "")
     add_keys(keys_closed_by_text(title))
     add_keys(keys_closed_by_text(body))
+    number = pull.get("number")
+    if isinstance(number, int):
+        for commit in github_list(client, f"repos/{repository}/pulls/{number}/commits"):
+            message = str(
+                ((commit.get("commit") or {}).get("message") or commit.get("message") or "")
+            )
+            add_keys(keys_closed_by_text(message))
     for issue_repo, issue_number in closing_issue_refs(client, repository, pull):
         issue = closed_issue(client, issue_repo, issue_number)
         add_keys(keys_closed_by_text(str(issue.get("title") or "")))
@@ -1347,26 +1368,34 @@ def collect_candidates(
         mapped_ok = False
         try:
             for sha in targets["commits"]:
-                mapped.extend(keys_for_reverted_commit(client, repository, sha))
-                mapped_ok = True
+                found = keys_for_reverted_commit(client, repository, sha)
                 target_counts[f"commit:{sha}"] = target_counts.get(f"commit:{sha}", 0) + 1
+                if found:
+                    mapped.extend(found)
+                    mapped_ok = True
+                else:
+                    ambiguous = True
             for repo, number in targets["pulls"]:
-                mapped.extend(keys_for_reverted_pull(client, repo, number))
-                mapped_ok = True
+                found = keys_for_reverted_pull(client, repo, number)
                 ident = f"pull:{repo}#{number}"
                 target_counts[ident] = target_counts.get(ident, 0) + 1
+                if found:
+                    mapped.extend(found)
+                    mapped_ok = True
+                else:
+                    ambiguous = True
             for title in targets["titles"]:
                 matches = pulls_by_title.get(title) or []
+                found: list[str] = []
                 if len(matches) == 1:
-                    mapped.extend(keys_closed_by_pull(client, repository, matches[0]))
-                    mapped_ok = True
-                    ident = f"title:{title}"
-                    target_counts[ident] = target_counts.get(ident, 0) + 1
+                    found = keys_closed_by_pull(client, repository, matches[0])
                 elif keys_closed_by_text(title) or keys_in(title):
-                    mapped.extend(keys_closed_by_text(title) or keys_in(title))
+                    found = keys_closed_by_text(title) or keys_in(title)
+                ident = f"title:{title}"
+                target_counts[ident] = target_counts.get(ident, 0) + 1
+                if found:
+                    mapped.extend(found)
                     mapped_ok = True
-                    ident = f"title:{title}"
-                    target_counts[ident] = target_counts.get(ident, 0) + 1
                 else:
                     ambiguous = True
             named = keys_in(text)
@@ -1879,6 +1908,7 @@ def run(client: Any | None = None) -> int:
         "dry_run": dry_run,
     }
     lookup_failed = False
+    commented_keys: set[str] = set()
 
     try:
         new_sha = resolve_commit(client, repository, new)
@@ -1965,6 +1995,8 @@ def run(client: Any | None = None) -> int:
                     report["review"].append({"key": key, "reason": comment_error})
                     continue
                 commented = True
+            if commented:
+                commented_keys.add(key)
             try:
                 fresh = jira_get_issue(client, key)
             except Exception:
@@ -2051,6 +2083,11 @@ def run(client: Any | None = None) -> int:
 
         report["stale"] = stale_ready_tickets(client, datetime.now(timezone.utc))
     except RetryTooLong:
+        for key in sorted(commented_keys):
+            if not any(item["key"] == key for item in report["closed"]):
+                report["partial"].append(
+                    {"key": key, "reason": "comment stored; retry delay too long"}
+                )
         render_report(
             repository,
             previous,
@@ -2063,6 +2100,12 @@ def run(client: Any | None = None) -> int:
         error("Retry-After delay is too long for this run.")
         return 1
     except Exception:
+        for key in sorted(commented_keys):
+            if not any(item["key"] == key for item in report["closed"]):
+                if not any(item["key"] == key for item in report["partial"]):
+                    report["partial"].append(
+                        {"key": key, "reason": "comment stored; update did not finish"}
+                    )
         render_report(
             repository,
             previous,

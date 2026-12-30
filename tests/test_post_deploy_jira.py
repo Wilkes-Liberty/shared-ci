@@ -110,6 +110,12 @@ class MatchingTest(unittest.TestCase):
 
     def test_closing_keyword_counts_and_relate_does_not(self):
         self.assertEqual(mod.closing_keys_in_body("Fixes DEV-10"), ["DEV-10"])
+        self.assertEqual(
+            mod.closing_keys_in_body(
+                "Fixes [DEV-123](https://example.atlassian.net/browse/DEV-123)"
+            ),
+            ["DEV-123"],
+        )
         self.assertEqual(mod.closing_keys_in_body("Relates to DEV-10"), [])
         self.assertEqual(mod.mentioned_keys_in_body("Relates to DEV-10"), ["DEV-10"])
         self.assertEqual(mod.mentioned_keys_in_body("See DEV-11 for context"), ["DEV-11"])
@@ -192,6 +198,7 @@ class PostDeployJiraScriptTest(unittest.TestCase):
             },
             f"repos/{REPO}/commits/{SHA_NEW}/pulls": [pull],
             f"repos/{REPO}/pulls/7": pull,
+            f"repos/{REPO}/pulls/7/commits": [],
         }
 
     def jira_bundle(self, tickets, stale=None, extra=None):
@@ -1055,6 +1062,8 @@ class CurrentReviewTest(PostDeployJiraScriptTest):
             f"repos/{REPO}/commits/{SHA_REVERT}/pulls": [revert],
             f"repos/{REPO}/pulls/7": feature,
             f"repos/{REPO}/pulls/8": revert,
+            f"repos/{REPO}/pulls/7/commits": [],
+            f"repos/{REPO}/pulls/8/commits": [],
         }
 
     def test_feature_and_revert_in_same_release_holds(self):
@@ -1395,7 +1404,7 @@ class CurrentReviewTest(PostDeployJiraScriptTest):
         overlay_github[f"repos/{OVERLAY_REPO}/issues/12"] = github[f"repos/{REPO}/issues/12"]
         proxy_tickets = [
             issue("DEV-360", summary="Reload the VPS proxies"),
-            issue("DEV-361", summary="Reload the Caddy proxies"),
+            issue("DEV-361", summary="Reload the edge proxies"),
         ]
         proxy = self.run_script(
             overlay_github,
@@ -1487,6 +1496,148 @@ class CurrentReviewTest(PostDeployJiraScriptTest):
         readme = README.read_text()
         self.assertIn("jira-environment: production", readme)
 
+    def _original_without_key_in_pr_text(self, revert_subject):
+        feature = {
+            "number": 7,
+            "title": "Ship the catalog cache",
+            "body": "Ready for review.",
+            "head": {"ref": "catalog-cache"},
+            "merged": True,
+            "merged_at": "2026-12-30T05:13:43Z",
+        }
+        revert = {
+            "number": 8,
+            "title": revert_subject,
+            "body": "",
+            "head": {"ref": "revert-cache"},
+            "merged": True,
+            "merged_at": "2026-12-30T06:00:00Z",
+        }
+        feature_commit = {
+            "sha": SHA_OLD,
+            "commit": {"message": "Fixes DEV-100"},
+        }
+        return {
+            f"repos/{REPO}/commits/v1.0.0": {"sha": SHA_OLD},
+            f"repos/{REPO}/commits/v1.1.0": {"sha": SHA_REVERT},
+            f"repos/{REPO}/commits/{SHA_NEW}": {
+                "sha": SHA_NEW,
+                "commit": {"message": "Merge pull request #7"},
+            },
+            f"repos/{REPO}/compare/v1.0.0...v1.1.0": {
+                "status": "ahead",
+                "total_commits": 3,
+                "commits": [
+                    {"sha": SHA_OLD, "commit": {"message": "Fixes DEV-100"}},
+                    {"sha": SHA_NEW, "commit": {"message": "Merge pull request #7"}},
+                    {"sha": SHA_REVERT, "commit": {"message": revert_subject}},
+                ],
+            },
+            f"repos/{REPO}/commits/{SHA_NEW}/pulls": [feature],
+            f"repos/{REPO}/commits/{SHA_REVERT}/pulls": [revert],
+            f"repos/{REPO}/commits/{SHA_OLD}/pulls": [feature],
+            f"repos/{REPO}/pulls/7": feature,
+            f"repos/{REPO}/pulls/8": revert,
+            f"repos/{REPO}/pulls/7/commits": [feature_commit],
+            f"repos/{REPO}/pulls/8/commits": [],
+        }
+
+    def test_revert_reverts_pr_maps_original_commit_key(self):
+        github = self._original_without_key_in_pr_text("Reverts #7")
+        result = self.run_script(github, self.jira_bundle([issue("DEV-100")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-100: reverted in this release", result.stdout)
+        self.assertNotIn("moved to Done", result.stdout)
+
+    def test_revert_of_merge_commit_maps_original_pr_commits(self):
+        github = self._original_without_key_in_pr_text(
+            f"Revert the catalog change\n\nThis reverts commit {SHA_NEW}."
+        )
+        result = self.run_script(github, self.jira_bundle([issue("DEV-100")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-100: reverted in this release", result.stdout)
+        self.assertNotIn("moved to Done", result.stdout)
+
+    def test_markdown_closing_link_closes_ticket(self):
+        link = "Fixes [DEV-123](https://example.atlassian.net/browse/DEV-123)"
+        github = self.base_github(link, link)
+        result = self.run_script(github, self.jira_bundle([issue("DEV-123")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("DEV-123: moved to Done", result.stdout)
+
+    def test_bare_key_in_title_still_does_not_close(self):
+        github = self.base_github("DEV-123: ship it", "DEV-123: ship it")
+        result = self.run_script(github, self.jira_bundle([issue("DEV-123")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertNotIn("DEV-123: moved to Done", result.stdout)
+
+    def test_live_transport_write_timeout_is_uncertain(self):
+        transport = mod.LiveTransport.__new__(mod.LiveTransport)
+        transport._opener = mock.Mock()
+        transport._opener.open.side_effect = TimeoutError("timed out")
+        request = mock.Mock()
+        request.full_url = "https://example.invalid/rest"
+        with self.assertRaises(mod.UncertainWrite):
+            transport._read(request, write=True)
+
+    def test_live_transport_graphql_errors_fail(self):
+        transport = mod.LiveTransport.__new__(mod.LiveTransport)
+        transport.github_bearer = "token"
+        transport._opener = mock.Mock()
+
+        class FakeResponse:
+            def read(self):
+                return b'{"errors":[{"message":"denied"}],"data":null}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        transport._opener.open.return_value = FakeResponse()
+        with self.assertRaises(RuntimeError):
+            transport.github_graphql("Wilkes-Liberty", "webcms", 7)
+
+    def test_forbidden_after_comment_names_the_ticket(self):
+        github = self.base_github("Fixes DEV-390", "Fixes DEV-390")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-390")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-390/transitions": {
+                    "code": 403,
+                    "save": False,
+                    "times": 1,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn("DEV-390", result.stdout)
+        self.assertIn("Tickets with a comment or an unfinished transition", result.stdout)
+        stored = self.stored_issue("DEV-390")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+
+    def test_repeated_429_after_comment_names_the_ticket(self):
+        github = self.base_github("Fixes DEV-391", "Fixes DEV-391")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-391")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-391/transitions": {
+                    "code": 429,
+                    "save": False,
+                    "times": 8,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn("DEV-391", result.stdout)
+        self.assertIn("Tickets with a comment or an unfinished transition", result.stdout)
+
 
 class WorkflowContractTest(unittest.TestCase):
     def test_dry_run_defaults_true_and_secrets_are_named(self):
@@ -1539,3 +1690,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("Recover post-deploy Jira", readme)
         self.assertIn("wilkesliberty-overlay", readme)
         self.assertIn("Tickets created automatically by Linear are out of scope.", readme)
+        self.assertIn("Fixes DEV-123", readme)
+        self.assertIn("Part of DEV-123", readme)
+        self.assertRegex(
+            readme,
+            r"deployed-version:[\s\S]*?required: true",
+        )

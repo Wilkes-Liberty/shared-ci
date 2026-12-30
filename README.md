@@ -507,6 +507,11 @@ subject, pull request title or branch name is a mention. `Part of`,
 release titles that list tickets do not close. If any associated pull
 request says the work is partial, the ticket is held.
 
+Authors must write one line per ticket: `Fixes DEV-123` when the ticket is
+finished, or `Part of DEV-123` otherwise. A Markdown link after the closing
+word, such as `Fixes [DEV-123](https://example.atlassian.net/browse/DEV-123)`,
+also counts. A bare key in a title still closes nothing.
+
 A ticket moves to Done only when it is currently Ready for release and the
 script finds positive evidence that it is eligible. Hold by default for
 alert, backup, certificate, drift, runner, access and security topics,
@@ -647,8 +652,8 @@ on:
         required: true
         type: string
       deployed-version:
-        description: Currently deployed version, if later than new-version.
-        required: false
+        description: Currently deployed version. Required for recovery.
+        required: true
         type: string
       deploy-run-url:
         description: URL of the production deploy workflow run.
