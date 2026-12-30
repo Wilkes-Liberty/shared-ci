@@ -33,6 +33,10 @@ CLEAN = 0
 DIRTY = 1
 
 HUMAN = ("Jeremy Michael Cerda", "jmcerda@wilkesliberty.com")
+# Automated identity that previously passed the matcher: product token
+# absent from AI_AUTHOR / IDENTITY_*, and a company-domain mailbox that
+# is not itself a vendor string.
+DISALLOWED = ("Grok Bot", "1@wilkesliberty.com")
 
 
 def trailer(author: str) -> str:
@@ -214,6 +218,72 @@ class IdentityFalsePositiveTest(unittest.TestCase):
         self.repo.commit("fix: upstream contribution",
                          identity=("Outside Contributor", "someone@example.org"))
         self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_operator_company_address_passes(self):
+        """Ordinary operator commits on the company domain must still pass."""
+        self.repo.commit("fix: operator change", identity=HUMAN)
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_nearby_company_mailbox_passes(self):
+        """A different local-part on the same domain is not the denylisted mailbox."""
+        self.repo.commit("fix: nearby mailbox",
+                         identity=("Ops Desk", "11@wilkesliberty.com"))
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_product_token_inside_a_longer_name_passes(self):
+        """Bounded matching: a longer token that merely contains the product name."""
+        self.repo.commit("fix: longer name",
+                         identity=("Grokster", "grokster@example.com"))
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+
+class DisallowedAutomatedIdentityTest(unittest.TestCase):
+    """The automated identity that previously passed as author, committer, and trailer.
+
+    Name and mailbox are both listed because either field can appear without
+    the other. Ordinary operator commits stay green in IdentityFalsePositiveTest.
+    """
+
+    def setUp(self):
+        self.repo = Repo()
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def test_disallowed_author_fails(self):
+        self.repo.commit("fix: automated author", identity=DISALLOWED)
+        result = self.repo.check()
+        self.assertEqual(result.returncode, DIRTY)
+        self.assertIn("AI author identity", result.stdout)
+
+    def test_disallowed_author_email_with_other_name_fails(self):
+        self.repo.commit("fix: mailbox only",
+                         identity=("J. Doe", DISALLOWED[1]))
+        result = self.repo.check()
+        self.assertEqual(result.returncode, DIRTY)
+        self.assertIn("AI author identity", result.stdout)
+
+    def test_disallowed_author_name_with_other_email_fails(self):
+        self.repo.commit("fix: name only",
+                         identity=(DISALLOWED[0], "bot@example.com"))
+        result = self.repo.check()
+        self.assertEqual(result.returncode, DIRTY)
+        self.assertIn("AI author identity", result.stdout)
+
+    def test_disallowed_committer_fails_even_with_human_author(self):
+        self.repo.commit("fix: apply a suggestion", identity=HUMAN,
+                         committer=DISALLOWED)
+        result = self.repo.check()
+        self.assertEqual(result.returncode, DIRTY)
+        self.assertIn("AI committer identity", result.stdout)
+
+    def test_disallowed_coauthor_trailer_fails(self):
+        self.repo.commit(
+            "a change\n\n" + trailer(f"{DISALLOWED[0]} <{DISALLOWED[1]}>")
+        )
+        result = self.repo.check()
+        self.assertEqual(result.returncode, DIRTY)
+        self.assertIn("co-author trailer", result.stdout)
 
 
 class MergeCommitTest(unittest.TestCase):
