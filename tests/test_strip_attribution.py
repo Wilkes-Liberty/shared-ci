@@ -42,6 +42,7 @@ CURSOR = ("Cursor Agent", "cursoragent@cursor.com")
 # that prompted the identity scan used this author on a merged PR.
 AUTOFIX = ("copilot-swe-agent[bot]", "198982749+Copilot@users.noreply.github.com")
 AUTOFIX_DISPLAY = ("Copilot Autofix", "198982749+Copilot@users.noreply.github.com")
+DISALLOWED = ("Grok Bot", "1@wilkesliberty.com")
 
 
 def trailer(author: str) -> str:
@@ -190,6 +191,9 @@ class PatternSyncTest(unittest.TestCase):
         self.assertEqual(check.IDENTITY_UNAMBIGUOUS, strip.IDENTITY_UNAMBIGUOUS)
         self.assertEqual(check.IDENTITY_AMBIGUOUS, strip.IDENTITY_AMBIGUOUS)
         self.assertEqual(check.IDENTITY_BOT_MARKER, strip.IDENTITY_BOT_MARKER)
+        self.assertEqual(
+            check.DISALLOWED_IDENTITY_EMAILS, strip.DISALLOWED_IDENTITY_EMAILS
+        )
         self.assertEqual(check.CURSOR_PR_BODY_BEGIN, strip.CURSOR_PR_BODY_BEGIN)
         self.assertEqual(check.CURSOR_PR_BODY_END, strip.CURSOR_PR_BODY_END)
 
@@ -206,6 +210,11 @@ class PatternSyncTest(unittest.TestCase):
             (("Claude Dupont", "claude.dupont@example.fr"), False),
             (("dependabot[bot]",
               "49699333+dependabot[bot]@users.noreply.github.com"), False),
+            (DISALLOWED, True),
+            (("J. Doe", DISALLOWED[1]), True),
+            ((DISALLOWED[0], "bot@example.com"), True),
+            (("Ops Desk", "11@wilkesliberty.com"), False),
+            (("Grokster", "grokster@example.com"), False),
         )
         for (name, email), expect_ai in cases:
             identities = ((name, email), ("", ""))
@@ -480,6 +489,91 @@ class TrailerAndDateTest(unittest.TestCase):
         ident = self.repo.log_identity()
         self.assertEqual((ident["author_name"], ident["author_email"]), HUMAN)
         self.assertEqual((ident["committer_name"], ident["committer_email"]), HUMAN)
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+
+class DisallowedAutomatedIdentityStripTest(unittest.TestCase):
+    """Strip treats the previously missed automated identity like other AI identities.
+
+    Unambiguous product tokens follow Autofix: rewrite when a human
+    Co-authored-by or a safe STRIP_AUTHOR_* is present; otherwise leave
+    the identity dirty so the check fails closed. Credit trailers naming
+    that identity are removed. Operator commits stay untouched.
+    """
+
+    def setUp(self):
+        self.repo = Repo()
+
+    def tearDown(self):
+        self.repo.cleanup()
+
+    def test_disallowed_coauthor_trailer_is_removed(self):
+        self.repo.commit(
+            "a change\n\n" + trailer(f"{DISALLOWED[0]} <{DISALLOWED[1]}>")
+        )
+        self.assertIn(DISALLOWED[0], self.repo.message())
+        result = self.repo.strip()
+        self.assertEqual(result.returncode, CLEAN, result.stderr + result.stdout)
+        self.assertNotIn(DISALLOWED[0], self.repo.message())
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_disallowed_author_with_human_coauthor_is_rewritten(self):
+        msg = (
+            "automated tip\n\n"
+            + trailer(f"{HUMAN_NOREPLY[0]} <{HUMAN_NOREPLY[1]}>")
+        )
+        self.repo.commit(msg, identity=DISALLOWED, committer=DISALLOWED)
+        result = self.repo.strip()
+        self.assertEqual(result.returncode, CLEAN, result.stderr + result.stdout)
+        ident = self.repo.log_identity()
+        self.assertEqual((ident["author_name"], ident["author_email"]), HUMAN_NOREPLY)
+        self.assertEqual(
+            (ident["committer_name"], ident["committer_email"]), HUMAN_NOREPLY
+        )
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_disallowed_author_with_safe_env_is_rewritten(self):
+        opener = ("other-operator", "other-operator@users.noreply.github.com")
+        self.repo.commit("automated tip", identity=DISALLOWED, committer=DISALLOWED)
+        result = self.repo.strip(extra_env={
+            "STRIP_AUTHOR_NAME": opener[0],
+            "STRIP_AUTHOR_EMAIL": opener[1],
+        })
+        self.assertEqual(result.returncode, CLEAN, result.stderr + result.stdout)
+        ident = self.repo.log_identity()
+        self.assertEqual((ident["author_name"], ident["author_email"]), opener)
+        self.assertEqual((ident["committer_name"], ident["committer_email"]), opener)
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_disallowed_author_without_human_or_safe_env_stays_dirty(self):
+        self.repo.commit("automated tip", identity=DISALLOWED, committer=DISALLOWED)
+        before = self.repo.log_identity()
+        result = self.repo.strip()
+        self.assertEqual(result.returncode, CLEAN, result.stderr)
+        self.assertEqual(self.repo.log_identity(), before)
+        self.assertIn("fail closed", result.stdout)
+        check = self.repo.check()
+        self.assertEqual(check.returncode, DIRTY, check.stdout)
+        self.assertIn("AI author identity", check.stdout)
+
+    def test_disallowed_committer_on_human_author_is_rewritten(self):
+        self.repo.commit(
+            "apply a suggestion",
+            identity=HUMAN,
+            committer=DISALLOWED,
+        )
+        result = self.repo.strip()
+        self.assertEqual(result.returncode, CLEAN, result.stderr + result.stdout)
+        ident = self.repo.log_identity()
+        self.assertEqual((ident["author_name"], ident["author_email"]), HUMAN)
+        self.assertEqual((ident["committer_name"], ident["committer_email"]), HUMAN)
+        self.assertEqual(self.repo.check().returncode, CLEAN)
+
+    def test_operator_commit_is_untouched(self):
+        sha = self.repo.commit("a normal operator change", identity=HUMAN)
+        result = self.repo.strip()
+        self.assertEqual(result.returncode, CLEAN)
+        self.assertEqual(self.repo._git("rev-parse", "HEAD").stdout.strip(), sha)
         self.assertEqual(self.repo.check().returncode, CLEAN)
 
 

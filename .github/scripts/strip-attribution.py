@@ -89,7 +89,7 @@ from typing import List, Optional, Tuple
 
 AI_AUTHOR = (
     r"claude|anthropic|copilot|codex|cursor|devin|aider|windsurf|"
-    r"chatgpt|openai|gemini|llama|"
+    r"chatgpt|openai|gemini|llama|grok|"
     r"powered\s+by\s+ai|\bai\s+(?:assistant|agent|bot)\b"
 )
 
@@ -125,8 +125,16 @@ STRIP_LINE_PATTERNS = [
 # one in an author field is the claim by itself.
 IDENTITY_UNAMBIGUOUS = (
     r"anthropic|openai|copilot|chatgpt|windsurf|aider|"
-    r"github\s*copilot|swe-?agent"
+    r"github\s*copilot|swe-?agent|grok"
 )
+
+# Exact mailboxes used by a known automated identity. Compared case-insensitively
+# against the email field only, so a nearby local-part on the same domain
+# (`11@…`, an operator address) is not a hit. Domain-wide matching would fail
+# ordinary operator commits.
+DISALLOWED_IDENTITY_EMAILS = frozenset({
+    "1@wilkesliberty.com",
+})
 
 # AMBIGUOUS -- also ordinary human given names or common words. `claude` and
 # `devin` are names people have; `gemini`, `cursor`, `codex` and `llama` are
@@ -172,7 +180,8 @@ def find_identity_attribution(identities):
     `identities` is ((author_name, author_email), (committer_name, committer_email)).
 
     An identity counts as an attribution when it contains an unambiguous vendor
-    or product name, OR an ambiguous token together with a bot/agent marker.
+    or product name, OR an ambiguous token together with a bot/agent marker,
+    OR an exact mailbox listed in DISALLOWED_IDENTITY_EMAILS.
     Name and email are considered as one string per role, so a marker in the
     address qualifies a token in the name -- `Claude <claude-code[bot]@...>` is
     one identity, not two unrelated fields.
@@ -191,6 +200,9 @@ def find_identity_attribution(identities):
         hit = AI_IDENTITY_UNAMBIGUOUS.search(identity)
         if hit:
             return f"an AI {role} identity ({hit.group(0)} in: {identity})"
+
+        if email and email.strip().lower() in DISALLOWED_IDENTITY_EMAILS:
+            return f"an AI {role} identity ({email.strip()} in: {identity})"
 
         hit = AI_IDENTITY_AMBIGUOUS.search(identity)
         if hit and AI_IDENTITY_MARKER.search(identity):
@@ -316,6 +328,8 @@ def identity_is_unambiguous_ai(name: str, email: str) -> bool:
     identity = " ".join(v for v in (name, email) if v)
     if not identity:
         return False
+    if email and email.strip().lower() in DISALLOWED_IDENTITY_EMAILS:
+        return True
     return AI_IDENTITY_UNAMBIGUOUS.search(identity) is not None
 
 
