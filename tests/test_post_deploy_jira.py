@@ -45,32 +45,28 @@ NORMAL_HISTORY = [
     }
 ]
 
-DEV_2627_DESCRIPTION = (
-    "Office mesh access still depends on a relay, and direct connectivity has "
-    "not been verified. Ethernet-only operation and a successful backup also "
-    "remain unconfirmed after correcting the NAS subnet mask, while off-site "
-    "Finder access needs verification. We need to complete these checks while "
-    "keeping the existing network isolation rule in force."
+BACKUP_ACCESS_DESCRIPTION = (
+    "Direct access to the backup store is still unverified. A restore from "
+    "the latest backup also remains unconfirmed."
 )
-DEV_2259_DESCRIPTION = """## What happens
+RUNNER_DONE_WHEN_DESCRIPTION = """## What happens
 
-On the live runner host (Keystone v2.70.0, 2026-12-24 05:39Z), a Kata job container on a per-build network reaches its service container by address but not by name: `wget: bad address 'web'`.
+A runner job cannot reach its service container by name.
 
 ## Done when
 
-* A Kata job resolves its service aliases with no new egress and no DNS server outside the slot.
-* The qualification on the host (`qualify-job-runtime.sh`) covers a service reached by name, so this cannot pass unnoticed again. CI cannot run Kata.
+* A runner job resolves its service alias by name.
+* The host check covers a service reached by name.
 """
-PR_3269_BODY = (
-    "Follow-up noted on infra#1371. Part of DEV-268.\n\n"
+PART_OF_BODY = (
+    "Follow-up noted on the tracker. Part of DEV-100.\n\n"
     "## What\n\n"
-    "- `composer.json` now requires `ext-intl`.\n"
+    "- The package manifest now requires the missing library.\n"
 )
-PR_3222_BODY = (
-    "Merge this to install all of our Drupal modules on Tribunal, at their latest releases.\n\n"
-    "## Left for DEV-2434\n\n"
-    "The five new modules are betas. Editor UX testing, ClamAV in DDEV, and the "
-    "staging and production rollout are still open.\n"
+LEFT_FOR_BODY = (
+    "Merge this to install the remaining packages.\n\n"
+    "## Left for DEV-200\n\n"
+    "Editor checks and the later rollout are still open.\n"
 )
 
 
@@ -109,7 +105,7 @@ class MatchingTest(unittest.TestCase):
         self.assertEqual(mod.direct_keys("feature/DEV-44-cache"), ["DEV-44"])
 
     def test_title_similarity_is_not_a_key(self):
-        self.assertEqual(mod.direct_keys("Release 1.140.2"), [])
+        self.assertEqual(mod.direct_keys("Release 9.9.9"), [])
         self.assertEqual(mod.keys_in("Update MCP Sentinel to 3.12.0"), [])
 
     def test_closing_keyword_counts_and_relate_does_not(self):
@@ -120,8 +116,8 @@ class MatchingTest(unittest.TestCase):
 
     def test_negation_and_partial_wording_do_not_close(self):
         self.assertEqual(mod.closing_keys_in("This does not fix DEV-100"), [])
-        self.assertEqual(mod.partial_keys_in("Part of DEV-268."), ["DEV-268"])
-        self.assertEqual(mod.partial_keys_in("## Left for DEV-2434"), ["DEV-2434"])
+        self.assertEqual(mod.partial_keys_in("Part of DEV-100."), ["DEV-100"])
+        self.assertEqual(mod.partial_keys_in("## Left for DEV-200"), ["DEV-200"])
         self.assertEqual(mod.closing_keys_in("Revert \"Fixes DEV-12\""), [])
 
     def test_malicious_title_does_not_create_a_key_from_shell(self):
@@ -291,12 +287,12 @@ class PostDeployJiraScriptTest(unittest.TestCase):
 
     def test_title_only_match_does_not_close(self):
         github = self.base_github(
-            "Release 1.140.2",
-            "Release 1.140.2",
-            branch="release-1-140-2",
+            "Release 9.9.9",
+            "Release 9.9.9",
+            branch="release-9-9-9",
         )
         ticket = issue("DEV-200")
-        ticket["fields"]["summary"] = "Release 1.140.2"
+        ticket["fields"]["summary"] = "Release 9.9.9"
         jira = self.jira_bundle([ticket])
         result = self.run_script(github, jira)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -440,33 +436,33 @@ class PostDeployJiraScriptTest(unittest.TestCase):
 
 
 class ReviewRegressionTest(PostDeployJiraScriptTest):
-    def test_hold_dev_2627_access_and_backup_topics(self):
-        github = self.base_github("Fixes DEV-2627", "Fixes DEV-2627")
+    def test_hold_backup_and_access_topics(self):
+        github = self.base_github("Fixes DEV-100", "Fixes DEV-100")
         ticket = issue(
-            "DEV-2627",
+            "DEV-100",
             labels=["Task", "infra"],
-            description=DEV_2627_DESCRIPTION,
-            summary="Verify direct office access and NAS backup operation",
+            description=BACKUP_ACCESS_DESCRIPTION,
+            summary="Verify direct access and backup operation",
         )
         result = self.run_script(github, self.jira_bundle([ticket]))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
-        self.assertIn("DEV-2627:", result.stdout)
-        self.assertRegex(result.stdout, r"DEV-2627: .*(access|backup) topic")
+        self.assertIn("DEV-100:", result.stdout)
+        self.assertRegex(result.stdout, r"DEV-100: .*(access|backup) topic")
 
-    def test_hold_dev_2259_runner_and_done_when(self):
-        github = self.base_github("Fixes DEV-2259", "Fixes DEV-2259")
+    def test_hold_runner_and_done_when(self):
+        github = self.base_github("Fixes DEV-200", "Fixes DEV-200")
         ticket = issue(
-            "DEV-2259",
-            labels=["repo-keystone"],
-            description=DEV_2259_DESCRIPTION,
-            summary="GitLab runner jobs under Kata cannot reach their service containers by name",
+            "DEV-200",
+            labels=["repo-runner"],
+            description=RUNNER_DONE_WHEN_DESCRIPTION,
+            summary="Runner jobs cannot reach their service containers by name",
             issuetype="Bug",
         )
         result = self.run_script(github, self.jira_bundle([ticket]))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
-        self.assertIn("DEV-2259:", result.stdout)
+        self.assertIn("DEV-200:", result.stdout)
         self.assertTrue(
             "runner topic" in result.stdout
             or "Done when or acceptance criteria has no recorded completion" in result.stdout
@@ -541,45 +537,45 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         self.assertEqual(self.recorded_writes(), [])
         self.assertIn("DEV-100: mentioned without explicit closing wording", result.stdout)
 
-    def test_webcms_3269_part_of_dev_268_does_not_close(self):
+    def test_part_of_another_ticket_does_not_close(self):
         github = self.base_github(
-            "DEV-268: require the PHP intl extension in composer.json",
-            "DEV-268: require the PHP intl extension in composer.json",
-            body=PR_3269_BODY,
-            branch="chore/DEV-268-composer-ext-intl",
-            extra_pull={"number": 3269},
+            "DEV-100: require the missing library in the package manifest",
+            "DEV-100: require the missing library in the package manifest",
+            body=PART_OF_BODY,
+            branch="chore/DEV-100-package-library",
+            extra_pull={"number": 17},
         )
-        github[f"repos/{REPO}/pulls/3269"] = github[f"repos/{REPO}/pulls/7"]
+        github[f"repos/{REPO}/pulls/17"] = github[f"repos/{REPO}/pulls/7"]
         github[f"repos/{REPO}/commits/{SHA_NEW}/pulls"] = [
-            github[f"repos/{REPO}/pulls/3269"]
+            github[f"repos/{REPO}/pulls/17"]
         ]
-        ticket = issue("DEV-268", status="Ready for release", summary="Require ext-intl")
+        ticket = issue("DEV-100", status="Ready for release", summary="Require the missing library")
         result = self.run_script(github, self.jira_bundle([ticket]))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
-        self.assertNotIn("DEV-268: moved to Done", result.stdout)
-        self.assertIn("DEV-268:", result.stdout)
+        self.assertNotIn("DEV-100: moved to Done", result.stdout)
+        self.assertIn("DEV-100:", result.stdout)
 
-    def test_webcms_3222_left_for_dev_2434_holds(self):
+    def test_left_for_another_ticket_holds(self):
         github = self.base_github(
-            "DEV-2434: install all in-house modules and update them to the latest releases",
-            "DEV-2434: install all in-house modules and update them to the latest releases",
-            body=PR_3222_BODY,
-            branch="feature/DEV-2434-all-in-house-modules",
-            extra_pull={"number": 3222},
+            "DEV-200: install the remaining packages",
+            "DEV-200: install the remaining packages",
+            body=LEFT_FOR_BODY,
+            branch="feature/DEV-200-remaining-packages",
+            extra_pull={"number": 18},
         )
-        github[f"repos/{REPO}/pulls/3222"] = github[f"repos/{REPO}/pulls/7"]
+        github[f"repos/{REPO}/pulls/18"] = github[f"repos/{REPO}/pulls/7"]
         github[f"repos/{REPO}/commits/{SHA_NEW}/pulls"] = [
-            github[f"repos/{REPO}/pulls/3222"]
+            github[f"repos/{REPO}/pulls/18"]
         ]
         ticket = issue(
-            "DEV-2434",
-            summary="Install all in-house modules",
+            "DEV-200",
+            summary="Install the remaining packages",
         )
         result = self.run_script(github, self.jira_bundle([ticket]))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
-        self.assertIn("DEV-2434:", result.stdout)
+        self.assertIn("DEV-200:", result.stdout)
         self.assertIn("partial", result.stdout.lower())
 
     def test_negation_does_not_close(self):
@@ -597,8 +593,8 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
     def test_revert_and_release_title_do_not_close(self):
         github = self.base_github(
             'Revert "Fixes DEV-120"',
-            "Release 1.140.2: DEV-120, DEV-121",
-            branch="release-1-140-2",
+            "Release 9.9.9: DEV-120, DEV-121",
+            branch="release-9-9-9",
         )
         result = self.run_script(
             github, self.jira_bundle([issue("DEV-120"), issue("DEV-121")])
@@ -648,7 +644,7 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
             github[key.replace(REPO, OVERLAY_REPO)] = value
         ticket = issue(
             "DEV-140",
-            summary="Reload the VPS proxy after the Caddyfile change",
+            summary="Reload the VPS proxy after the config change",
             labels=["proxy"],
         )
         result = self.run_script(
@@ -807,11 +803,11 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         github = self.base_github(
             "Close linked infra issue",
             "Close linked infra issue",
-            body="Fixes Wilkes-Liberty/infra#1371",
+            body="Fixes Wilkes-Liberty/infra#12",
             branch="close-infra-issue",
         )
-        github["repos/Wilkes-Liberty/infra/issues/1371"] = {
-            "number": 1371,
+        github["repos/Wilkes-Liberty/infra/issues/12"] = {
+            "number": 12,
             "title": "Fixes DEV-190",
             "body": "Fixes DEV-190",
         }
@@ -1012,7 +1008,7 @@ class CurrentReviewTest(PostDeployJiraScriptTest):
         github = self.base_github("Fixes DEV-317", "Fixes DEV-317")
         ticket = issue(
             "DEV-317",
-            summary="Reload the VPS proxy after the Caddyfile change",
+            summary="Reload the VPS proxy after the config change",
             labels=["proxies"],
         )
         result = self.run_script(
