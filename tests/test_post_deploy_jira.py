@@ -25,9 +25,25 @@ spec.loader.exec_module(mod)
 
 SHA_OLD = "a" * 40
 SHA_NEW = "b" * 40
+SHA_REVERT = "c" * 40
+SHA_LATER = "d" * 40
 REPO = "Wilkes-Liberty/webcms"
+OVERLAY_REPO = "Wilkes-Liberty/wilkesliberty-overlay"
 RUN_URL = "https://github.com/Wilkes-Liberty/webcms/actions/runs/99"
+OVERLAY_RUN_URL = "https://github.com/Wilkes-Liberty/wilkesliberty-overlay/actions/runs/99"
 ISSUE_FIELDS = mod.ISSUE_FIELDS
+NORMAL_HISTORY = [
+    {
+        "created": "2026-12-01T00:00:00.000+0000",
+        "items": [
+            {
+                "field": "status",
+                "fromString": "To Do",
+                "toString": "Ready for release",
+            }
+        ],
+    }
+]
 
 DEV_2627_DESCRIPTION = (
     "Office mesh access still depends on a relay, and direct connectivity has "
@@ -82,7 +98,7 @@ def issue(
             "subtasks": subtasks if subtasks is not None else [],
         },
         "comments": comments if comments is not None else [],
-        "changelog": [],
+        "changelog": list(NORMAL_HISTORY),
     }
 
 
@@ -141,6 +157,7 @@ class PostDeployJiraScriptTest(unittest.TestCase):
         self.fixture = self.root / "fixture.json"
         self.writes = self.root / "writes.json"
         self.summary = self.root / "summary.md"
+        self.state = self.root / "state.json"
         self.pwned = Path("/tmp/pwned-post-deploy")
         if self.pwned.exists():
             self.pwned.unlink()
@@ -168,6 +185,7 @@ class PostDeployJiraScriptTest(unittest.TestCase):
             f"repos/{REPO}/commits/v1.0.0": {"sha": SHA_OLD},
             f"repos/{REPO}/commits/v1.1.0": {"sha": SHA_NEW},
             f"repos/{REPO}/compare/v1.0.0...v1.1.0": {
+                "status": "ahead",
                 "total_commits": 1,
                 "commits": [
                     {
@@ -208,10 +226,11 @@ class PostDeployJiraScriptTest(unittest.TestCase):
             data.update(extra)
         return data
 
-    def run_script(self, github, jira, extra_env=None, graphql=None):
-        self.fixture.write_text(
-            json.dumps({"github": github, "jira": jira, "graphql": graphql or {}})
-        )
+    def run_script(self, github, jira, extra_env=None, graphql=None, faults=None):
+        payload = {"github": github, "jira": jira, "graphql": graphql or {}}
+        if faults:
+            payload["faults"] = faults
+        self.fixture.write_text(json.dumps(payload))
         env = os.environ.copy()
         env.update(
             {
@@ -223,8 +242,11 @@ class PostDeployJiraScriptTest(unittest.TestCase):
                 "HEALTH_CHECK_PASSED": "true",
                 "PROXY_DEPLOYED": "true",
                 "DRY_RUN": "false",
+                "CALLER_REPOSITORY": REPO,
+                "CALLER_PRIVATE": "true",
                 "POST_DEPLOY_FIXTURE": str(self.fixture),
                 "POST_DEPLOY_WRITES": str(self.writes),
+                "POST_DEPLOY_STATE": str(self.state),
                 "GITHUB_STEP_SUMMARY": str(self.summary),
                 "JIRA_BASE_URL": "https://example.invalid",
                 "JIRA_EMAIL": "bot@example.invalid",
@@ -244,6 +266,15 @@ class PostDeployJiraScriptTest(unittest.TestCase):
         if not self.writes.exists():
             return []
         return json.loads(self.writes.read_text())
+
+    def stored_issue(self, key):
+        if not self.state.exists():
+            return {}
+        payload = json.loads(self.state.read_text())
+        issues = payload.get("issues") if isinstance(payload, dict) else payload
+        if not isinstance(issues, dict):
+            return {}
+        return issues.get(key) or {}
 
     def test_direct_key_closes(self):
         github = self.base_github("Fixes DEV-100", "Fixes DEV-100")
@@ -330,17 +361,17 @@ class PostDeployJiraScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(len(self.recorded_writes()), 2)
 
-        done = issue(
-            "DEV-700",
-            status="Done",
-            comments=[{"body": f"Production deploy verified.\n{marker}"}],
-        )
-        second = self.jira_bundle([done])
+        stored = self.stored_issue("DEV-700")
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+        self.assertEqual(len(stored.get("comments") or []), 1)
         self.writes.unlink()
-        result = self.run_script(github, second)
+        result = self.run_script(github, first)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
         self.assertIn("already Done", result.stdout)
+        stored = self.stored_issue("DEV-700")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertIn(marker, json.dumps(stored.get("comments")))
 
     def test_malicious_pr_title_is_harmless(self):
         title = "Fixes DEV-800: $(touch /tmp/pwned-post-deploy) `id`"
@@ -362,6 +393,8 @@ class PostDeployJiraScriptTest(unittest.TestCase):
                 "DEPLOY_SUCCEEDED": "true",
                 "HEALTH_CHECK_PASSED": "true",
                 "DRY_RUN": "false",
+                "CALLER_REPOSITORY": REPO,
+                "CALLER_PRIVATE": "true",
                 "GITHUB_STEP_SUMMARY": str(self.summary),
             }
         )
@@ -610,7 +643,9 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         self.assertNotIn("new-version: ${{ steps.binding.outputs.ref }}", text)
 
     def test_overlay_skip_vps_holds_proxy_ticket(self):
-        github = self.base_github("Fixes DEV-140", "Fixes DEV-140")
+        github = {}
+        for key, value in self.base_github("Fixes DEV-140", "Fixes DEV-140").items():
+            github[key.replace(REPO, OVERLAY_REPO)] = value
         ticket = issue(
             "DEV-140",
             summary="Reload the VPS proxy after the Caddyfile change",
@@ -619,7 +654,12 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         result = self.run_script(
             github,
             self.jira_bundle([ticket]),
-            extra_env={"PROXY_DEPLOYED": "false"},
+            extra_env={
+                "PROXY_DEPLOYED": "false",
+                "REPOSITORY": OVERLAY_REPO,
+                "CALLER_REPOSITORY": OVERLAY_REPO,
+                "DEPLOY_RUN_URL": OVERLAY_RUN_URL,
+            },
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
@@ -728,10 +768,7 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         result = self.run_script(github, self.jira_bundle([ticket]))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.recorded_writes(), [])
-        self.assertIn(
-            "DEV-150: ticket was reopened after an earlier automatic close",
-            result.stdout,
-        )
+        self.assertIn("DEV-150: ticket left Done and needs manual review", result.stdout)
 
     def test_done_transition_checked_before_comment(self):
         github = self.base_github("Fixes DEV-160", "Fixes DEV-160")
@@ -873,6 +910,588 @@ class ReviewRegressionTest(PostDeployJiraScriptTest):
         self.assertIn("DEV-231: ticket could not be read", result.stdout)
 
 
+class CurrentReviewTest(PostDeployJiraScriptTest):
+    def test_plural_and_singular_topics_hold(self):
+        for summary in (
+            "Daily backups fail",
+            "Configure alerts",
+            "Rotate certificates",
+            "Watch certificate-rotation",
+            "Review security_policy",
+        ):
+            with self.subTest(summary=summary):
+                github = self.base_github("Fixes DEV-310", "Fixes DEV-310")
+                result = self.run_script(
+                    github, self.jira_bundle([issue("DEV-310", summary=summary)])
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.recorded_writes(), [])
+                self.assertIn("topic requires a recorded check", result.stdout)
+
+    def test_unrelated_topic_substring_does_not_hold(self):
+        github = self.base_github("Fixes DEV-311", "Fixes DEV-311")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-311", summary="Ship the catalog cache")]),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("DEV-311: moved to Done", result.stdout)
+
+    def test_acceptance_heading_without_completion_holds(self):
+        github = self.base_github("Fixes DEV-312", "Fixes DEV-312")
+        ticket = issue("DEV-312", description="## Acceptance\n\n* The page returns 200.\n")
+        result = self.run_script(github, self.jira_bundle([ticket]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn(
+            "DEV-312: Done when or acceptance criteria has no recorded completion",
+            result.stdout,
+        )
+
+    def test_negation_on_previous_line_does_not_suppress_close(self):
+        self.assertEqual(
+            mod.closing_keys_in("No remaining notes.\nFixes DEV-313"),
+            ["DEV-313"],
+        )
+        github = self.base_github(
+            "Ship the cache",
+            "Ship the cache",
+            body="No remaining notes.\nFixes DEV-313",
+        )
+        result = self.run_script(github, self.jira_bundle([issue("DEV-313")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("DEV-313: moved to Done", result.stdout)
+
+    def test_release_title_starting_with_key_does_not_close_listed_tickets(self):
+        github = self.base_github(
+            "DEV-1: Release 1.2 (closes DEV-100)",
+            "DEV-1: Release 1.2 (closes DEV-100)",
+            branch="release-1-2",
+        )
+        result = self.run_script(
+            github, self.jira_bundle([issue("DEV-1"), issue("DEV-100")])
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertNotIn("moved to Done", result.stdout)
+
+    def test_dry_run_requires_explicit_false(self):
+        github = self.base_github("Fixes DEV-314", "Fixes DEV-314")
+        for value in ("", "0", "true", "no"):
+            with self.subTest(value=value):
+                if self.writes.exists():
+                    self.writes.unlink()
+                if self.state.exists():
+                    self.state.unlink()
+                result = self.run_script(
+                    github,
+                    self.jira_bundle([issue("DEV-314")]),
+                    extra_env={"DRY_RUN": value},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.recorded_writes(), [])
+                self.assertIn("dry-run: would move to Done", result.stdout)
+
+    def test_compare_status_other_than_ahead_fails_closed(self):
+        github = self.base_github("Fixes DEV-315", "Fixes DEV-315")
+        github[f"repos/{REPO}/compare/v1.0.0...v1.1.0"]["status"] = "diverged"
+        result = self.run_script(github, self.jira_bundle([issue("DEV-315")]))
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("The update stopped before finishing", result.stdout)
+
+    def test_truncated_compare_holds_candidates(self):
+        github = self.base_github("Fixes DEV-316", "Fixes DEV-316")
+        github[f"repos/{REPO}/compare/v1.0.0...v1.1.0"]["total_commits"] = 4
+        result = self.run_script(github, self.jira_bundle([issue("DEV-316")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("commit list was truncated", result.stdout)
+
+    def test_proxy_hold_does_not_apply_outside_overlay(self):
+        github = self.base_github("Fixes DEV-317", "Fixes DEV-317")
+        ticket = issue(
+            "DEV-317",
+            summary="Reload the VPS proxy after the Caddyfile change",
+            labels=["proxies"],
+        )
+        result = self.run_script(
+            github,
+            self.jira_bundle([ticket]),
+            extra_env={"PROXY_DEPLOYED": "false"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("DEV-317: moved to Done", result.stdout)
+
+    def _feature_and_revert_github(self, revert_subject, revert_body=""):
+        feature = {
+            "number": 7,
+            "title": "Fixes DEV-320",
+            "body": "Fixes DEV-320",
+            "head": {"ref": "fix-320"},
+            "merged": True,
+            "merged_at": "2026-12-30T05:13:43Z",
+        }
+        revert = {
+            "number": 8,
+            "title": revert_subject,
+            "body": revert_body,
+            "head": {"ref": "revert-320"},
+            "merged": True,
+            "merged_at": "2026-12-30T06:00:00Z",
+        }
+        return {
+            f"repos/{REPO}/commits/v1.0.0": {"sha": SHA_OLD},
+            f"repos/{REPO}/commits/v1.1.0": {"sha": SHA_REVERT},
+            f"repos/{REPO}/commits/{SHA_NEW}": {
+                "sha": SHA_NEW,
+                "commit": {"message": "Fixes DEV-320"},
+            },
+            f"repos/{REPO}/compare/v1.0.0...v1.1.0": {
+                "status": "ahead",
+                "total_commits": 2,
+                "commits": [
+                    {"sha": SHA_NEW, "commit": {"message": "Fixes DEV-320"}},
+                    {"sha": SHA_REVERT, "commit": {"message": revert_subject}},
+                ],
+            },
+            f"repos/{REPO}/commits/{SHA_NEW}/pulls": [feature],
+            f"repos/{REPO}/commits/{SHA_REVERT}/pulls": [revert],
+            f"repos/{REPO}/pulls/7": feature,
+            f"repos/{REPO}/pulls/8": revert,
+        }
+
+    def test_feature_and_revert_in_same_release_holds(self):
+        github = self._feature_and_revert_github('Revert "Fixes DEV-320"')
+        result = self.run_script(github, self.jira_bundle([issue("DEV-320")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-320:", result.stdout)
+        self.assertNotIn("moved to Done", result.stdout)
+
+    def test_revert_that_names_only_the_commit_sha_holds(self):
+        github = self._feature_and_revert_github(
+            f"Revert the catalog change\n\nThis reverts commit {SHA_NEW}."
+        )
+        result = self.run_script(github, self.jira_bundle([issue("DEV-320")]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-320: reverted in this release", result.stdout)
+
+    def test_later_revert_after_recovery_range_holds(self):
+        github = self.base_github("Fixes DEV-321", "Fixes DEV-321")
+        github[f"repos/{REPO}/commits/v1.2.0"] = {"sha": SHA_LATER}
+        github[f"repos/{REPO}/compare/v1.1.0...v1.2.0"] = {
+            "status": "ahead",
+            "total_commits": 1,
+            "commits": [
+                {
+                    "sha": SHA_LATER,
+                    "commit": {
+                        "message": f"Revert the catalog change\n\nThis reverts commit {SHA_NEW}."
+                    },
+                }
+            ],
+        }
+        github[f"repos/{REPO}/commits/{SHA_NEW}"] = {
+            "sha": SHA_NEW,
+            "commit": {"message": "Fixes DEV-321"},
+        }
+        github[f"repos/{REPO}/commits/{SHA_LATER}/pulls"] = []
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-321")]),
+            extra_env={"DEPLOYED_VERSION": "v1.2.0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-321: later revert after the selected range", result.stdout)
+
+    def test_ambiguous_revert_holds_every_candidate(self):
+        github = self.base_github("Fixes DEV-322", "Fixes DEV-322")
+        github[f"repos/{REPO}/compare/v1.0.0...v1.1.0"] = {
+            "status": "ahead",
+            "total_commits": 2,
+            "commits": [
+                {"sha": SHA_NEW, "commit": {"message": "Fixes DEV-322"}},
+                {"sha": SHA_REVERT, "commit": {"message": "Revert an unnamed change"}},
+            ],
+        }
+        github[f"repos/{REPO}/commits/{SHA_REVERT}/pulls"] = []
+        result = self.run_script(
+            github, self.jira_bundle([issue("DEV-322"), issue("DEV-323")])
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("ambiguous revert", result.stdout)
+
+    def _reopen_history(self):
+        return [
+            {
+                "created": "2026-12-01T00:00:00.000+0000",
+                "items": [
+                    {
+                        "field": "status",
+                        "fromString": "To Do",
+                        "toString": "Ready for release",
+                    }
+                ],
+            },
+            {
+                "created": "2026-12-02T00:00:00.000+0000",
+                "items": [
+                    {
+                        "field": "status",
+                        "fromString": "Ready for release",
+                        "toString": "Done",
+                    }
+                ],
+            },
+            {
+                "created": "2026-12-03T00:00:00.000+0000",
+                "items": [
+                    {
+                        "field": "status",
+                        "fromString": "Done",
+                        "toString": "Ready for release",
+                    }
+                ],
+            },
+        ]
+
+    def test_reopen_after_manual_close_holds_without_writes(self):
+        github = self.base_github("Fixes DEV-330", "Fixes DEV-330")
+        ticket = issue("DEV-330")
+        ticket["changelog"] = self._reopen_history()
+        result = self.run_script(github, self.jira_bundle([ticket]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-330: ticket left Done and needs manual review", result.stdout)
+
+    def test_reopen_after_automatic_close_holds_without_writes(self):
+        github = self.base_github("Fixes DEV-331", "Fixes DEV-331")
+        marker = "post-deploy-jira:Wilkes-Liberty/webcms:v1.0.0:" + SHA_OLD
+        ticket = issue(
+            "DEV-331",
+            comments=[{"body": f"Production deploy verified.\n{marker}"}],
+        )
+        ticket["changelog"] = self._reopen_history()
+        result = self.run_script(github, self.jira_bundle([ticket]))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("DEV-331: ticket left Done and needs manual review", result.stdout)
+
+    def test_comment_then_failed_transition_retries_without_duplicate(self):
+        github = self.base_github("Fixes DEV-340", "Fixes DEV-340")
+        jira = self.jira_bundle([issue("DEV-340")])
+        faults = {
+            "POST /rest/api/3/issue/DEV-340/transitions": {
+                "code": 503,
+                "save": False,
+                "times": 2,
+            }
+        }
+        first = self.run_script(github, jira, faults=faults)
+        self.assertEqual(first.returncode, 1, first.stderr + first.stdout)
+        stored = self.stored_issue("DEV-340")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(
+            stored.get("fields", {}).get("status", {}).get("name"),
+            "Ready for release",
+        )
+        self.assertIn("DEV-340", first.stdout)
+        second = self.run_script(github, jira, faults=faults)
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+        stored = self.stored_issue("DEV-340")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+        self.assertIn("DEV-340: moved to Done", second.stdout)
+
+    def test_comment_post_503_after_save_does_not_duplicate(self):
+        github = self.base_github("Fixes DEV-341", "Fixes DEV-341")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-341")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-341/comment": {
+                    "code": 503,
+                    "save": True,
+                    "times": 1,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        stored = self.stored_issue("DEV-341")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+
+    def test_comment_post_503_without_save_retries_once(self):
+        github = self.base_github("Fixes DEV-342", "Fixes DEV-342")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-342")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-342/comment": {
+                    "code": 503,
+                    "save": False,
+                    "times": 1,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        stored = self.stored_issue("DEV-342")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+
+    def test_comment_post_timeout_never_stores_two_comments(self):
+        github = self.base_github("Fixes DEV-343", "Fixes DEV-343")
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-343")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-343/comment": {
+                    "code": "timeout",
+                    "save": True,
+                    "times": 1,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        stored = self.stored_issue("DEV-343")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+
+    def test_public_and_mismatched_recovery_are_refused_without_private_details(self):
+        cases = (
+            {
+                "CALLER_REPOSITORY": "Wilkes-Liberty/shared-ci",
+                "CALLER_PRIVATE": "false",
+                "REPOSITORY": "Wilkes-Liberty/shared-ci",
+            },
+            {
+                "CALLER_REPOSITORY": REPO,
+                "CALLER_PRIVATE": "false",
+                "REPOSITORY": REPO,
+            },
+            {
+                "CALLER_REPOSITORY": REPO,
+                "CALLER_PRIVATE": "true",
+                "REPOSITORY": "Wilkes-Liberty/ui",
+            },
+        )
+        for extra in cases:
+            with self.subTest(extra=extra):
+                if self.writes.exists():
+                    self.writes.unlink()
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "PREVIOUS_VERSION": "v1.0.0",
+                        "NEW_VERSION": "v1.1.0",
+                        "DEPLOY_RUN_URL": RUN_URL,
+                        "DEPLOY_SUCCEEDED": "true",
+                        "HEALTH_CHECK_PASSED": "true",
+                        "DRY_RUN": "false",
+                        "GITHUB_STEP_SUMMARY": str(self.summary),
+                        "JIRA_BASE_URL": "https://example.invalid",
+                        "JIRA_EMAIL": "bot@example.invalid",
+                        "JIRA_API_TOKEN": "fixture-token",
+                    }
+                )
+                env.update(extra)
+                env.pop("POST_DEPLOY_FIXTURE", None)
+                result = subprocess.run(
+                    [sys.executable, "-I", str(SCRIPT)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                combined = result.stdout + result.stderr + self.summary.read_text()
+                self.assertEqual(result.returncode, 1, combined)
+                self.assertEqual(self.recorded_writes(), [])
+                self.assertNotIn("DEV-", combined)
+                self.assertNotIn("v1.0.0", combined)
+                self.assertNotIn("v1.1.0", combined)
+                self.assertNotIn(RUN_URL, combined)
+                self.assertNotIn("github.com/Wilkes-Liberty/webcms/pull", combined)
+
+    def test_partial_failure_names_commented_and_unfinished_tickets(self):
+        first = {
+            "number": 8,
+            "title": "Fixes DEV-350",
+            "body": "Fixes DEV-350",
+            "head": {"ref": "fix-350"},
+            "merged": True,
+            "merged_at": "2026-12-30T05:13:43Z",
+        }
+        second = {
+            "number": 9,
+            "title": "Fixes DEV-351",
+            "body": "Fixes DEV-351",
+            "head": {"ref": "fix-351"},
+            "merged": True,
+            "merged_at": "2026-12-30T06:00:00Z",
+        }
+        github = self.base_github("Fixes DEV-350", "Fixes DEV-350")
+        github[f"repos/{REPO}/commits/{SHA_NEW}/pulls"] = [first, second]
+        github[f"repos/{REPO}/pulls/8"] = first
+        github[f"repos/{REPO}/pulls/9"] = second
+        result = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-350"), issue("DEV-351")]),
+            faults={
+                "POST /rest/api/3/issue/DEV-351/transitions": {
+                    "code": 503,
+                    "save": False,
+                    "times": 2,
+                }
+            },
+        )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn("DEV-350: moved to Done", result.stdout)
+        self.assertIn("DEV-351", result.stdout)
+        self.assertIn("Tickets with a comment or an unfinished transition", result.stdout)
+        self.assertIn("comment stored", result.stdout)
+
+    def test_direct_and_linked_tickets_obey_shared_holds(self):
+        github = self.base_github(
+            "Fixes DEV-360",
+            "Fixes DEV-360",
+            body="Fixes DEV-360\nFixes #12",
+        )
+        github[f"repos/{REPO}/issues/12"] = {
+            "number": 12,
+            "title": "Fixes DEV-361",
+            "body": "Fixes DEV-361",
+        }
+        tickets = [
+            issue("DEV-360", summary="Rotate certificates"),
+            issue("DEV-361", summary="Ship the catalog cache"),
+        ]
+        failed = self.run_script(
+            github,
+            self.jira_bundle(tickets),
+            extra_env={"DEPLOY_SUCCEEDED": "false"},
+        )
+        self.assertEqual(failed.returncode, 0, failed.stderr + failed.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+
+        health = self.run_script(
+            github,
+            self.jira_bundle(tickets),
+            extra_env={"HEALTH_CHECK_PASSED": "false"},
+        )
+        self.assertEqual(health.returncode, 0, health.stderr + health.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+
+        held = self.run_script(github, self.jira_bundle(tickets))
+        self.assertEqual(held.returncode, 0, held.stderr + held.stdout)
+        self.assertIn("DEV-360:", held.stdout)
+        self.assertIn("topic requires a recorded check", held.stdout)
+        self.assertIn("DEV-361: moved to Done", held.stdout)
+        if self.state.exists():
+            self.state.unlink()
+        if self.writes.exists():
+            self.writes.unlink()
+
+        overlay_github = {}
+        for key, value in github.items():
+            overlay_github[key.replace(REPO, OVERLAY_REPO)] = value
+        overlay_github[f"repos/{OVERLAY_REPO}/issues/12"] = github[f"repos/{REPO}/issues/12"]
+        proxy_tickets = [
+            issue("DEV-360", summary="Reload the VPS proxies"),
+            issue("DEV-361", summary="Reload the Caddy proxies"),
+        ]
+        proxy = self.run_script(
+            overlay_github,
+            self.jira_bundle(proxy_tickets),
+            extra_env={
+                "PROXY_DEPLOYED": "false",
+                "REPOSITORY": OVERLAY_REPO,
+                "CALLER_REPOSITORY": OVERLAY_REPO,
+                "DEPLOY_RUN_URL": OVERLAY_RUN_URL,
+            },
+        )
+        self.assertEqual(proxy.returncode, 0, proxy.stderr + proxy.stdout)
+        self.assertIn("proxy ticket held", proxy.stdout)
+        self.assertNotIn("moved to Done", proxy.stdout)
+
+    def test_ordinary_direct_and_linked_write_and_rerun(self):
+        github = self.base_github("Fixes DEV-370", "Fixes DEV-370")
+        dry = self.run_script(
+            github,
+            self.jira_bundle([issue("DEV-370")]),
+            extra_env={"DRY_RUN": "true"},
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+
+        write = self.run_script(github, self.jira_bundle([issue("DEV-370")]))
+        self.assertEqual(write.returncode, 0, write.stderr + write.stdout)
+        stored = self.stored_issue("DEV-370")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+        rerun = self.run_script(github, self.jira_bundle([issue("DEV-370")]))
+        self.assertEqual(rerun.returncode, 0, rerun.stderr + rerun.stdout)
+        stored = self.stored_issue("DEV-370")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+
+        if self.state.exists():
+            self.state.unlink()
+        if self.writes.exists():
+            self.writes.unlink()
+        linked = self.base_github(
+            "Close linked issue",
+            "Close linked issue",
+            body="Fixes #12",
+            branch="close-linked",
+        )
+        linked[f"repos/{REPO}/issues/12"] = {
+            "number": 12,
+            "title": "Fixes DEV-371",
+            "body": "Fixes DEV-371",
+        }
+        dry_linked = self.run_script(
+            linked,
+            self.jira_bundle([issue("DEV-371")]),
+            extra_env={"DRY_RUN": "true"},
+        )
+        self.assertEqual(dry_linked.returncode, 0, dry_linked.stderr + dry_linked.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        write_linked = self.run_script(linked, self.jira_bundle([issue("DEV-371")]))
+        self.assertEqual(write_linked.returncode, 0, write_linked.stderr + write_linked.stdout)
+        stored = self.stored_issue("DEV-371")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+        self.assertEqual(stored.get("fields", {}).get("status", {}).get("name"), "Done")
+        rerun_linked = self.run_script(linked, self.jira_bundle([issue("DEV-371")]))
+        self.assertEqual(rerun_linked.returncode, 0, rerun_linked.stderr + rerun_linked.stdout)
+        stored = self.stored_issue("DEV-371")
+        self.assertEqual(len(stored.get("comments") or []), 1)
+
+    def test_missing_history_holds(self):
+        github = self.base_github("Fixes DEV-380", "Fixes DEV-380")
+        ticket = issue("DEV-380")
+        ticket["changelog"] = []
+        jira = self.jira_bundle([ticket])
+        jira["/rest/api/3/issue/DEV-380/changelog"]["incomplete"] = True
+        result = self.run_script(github, jira)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.recorded_writes(), [])
+        self.assertIn("Jira history is incomplete", result.stdout)
+
+    def test_retry_after_too_long_stops(self):
+        with self.assertRaises(mod.RetryTooLong):
+            mod.retry_delay({"Retry-After": "120"}, 0)
+        self.assertEqual(mod.retry_delay({"Retry-After": "7"}, 0), 7.0)
+
+    def test_workflow_documents_optional_environment(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("jira-environment:", text)
+        self.assertIn("environment: ${{ inputs.jira-environment }}", text)
+        self.assertIn("CALLER_PRIVATE", text)
+        readme = README.read_text()
+        self.assertIn("jira-environment: production", readme)
+
+
 class WorkflowContractTest(unittest.TestCase):
     def test_dry_run_defaults_true_and_secrets_are_named(self):
         text = WORKFLOW.read_text()
@@ -904,7 +1523,8 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("health-check-passed:", text)
         self.assertIn("concurrency:", text)
         self.assertIn("cancel-in-progress: false", text)
-        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("group: post-deploy-jira", text)
+        self.assertNotIn("workflow_dispatch:", text)
         self.assertRegex(
             text,
             r"deploy-succeeded:[\s\S]*?default: false",
@@ -919,4 +1539,7 @@ class WorkflowContractTest(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         self.assertIn("explicit", readme.lower())
         self.assertIn("previous-version", workflow)
-        self.assertIn("workflow_dispatch", workflow)
+        self.assertNotIn("workflow_dispatch:", workflow)
+        self.assertIn("Recover post-deploy Jira", readme)
+        self.assertIn("wilkesliberty-overlay", readme)
+        self.assertIn("Tickets created automatically by Linear are out of scope.", readme)

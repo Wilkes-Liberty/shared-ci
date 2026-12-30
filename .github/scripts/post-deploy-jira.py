@@ -13,8 +13,10 @@ A ticket moves to Done only when it is currently Ready for release and the
 script finds positive evidence that it is eligible: no hold topic, no open
 native task, Markdown checkbox or subtask, no unfinished Done-when or
 acceptance section, associated pull requests merged, a Done transition
-available, and no reopen after an earlier automatic close. Doubt leaves the
-ticket open and lists it for review. Dry-run is the default.
+available, and complete history that never left Done or returned to Ready
+for release. Doubt leaves the ticket open and lists it for review. Dry-run
+is the default. Writes run only when DRY_RUN is explicitly false, and only
+from a private caller whose repository input matches that caller.
 
 Untrusted commit, pull request and ticket text is never interpolated into a
 shell. GitHub and Jira calls use argument lists or urllib with a fixed method.
@@ -22,10 +24,12 @@ shell. GitHub and Jira calls use argument lists or urllib with a fixed method.
 Environment:
   REPOSITORY, PREVIOUS_VERSION, NEW_VERSION, DEPLOY_RUN_URL
   DEPLOY_SUCCEEDED, HEALTH_CHECK_PASSED, DRY_RUN, PROXY_DEPLOYED
+  DEPLOYED_VERSION (optional; defaults to NEW_VERSION)
+  CALLER_REPOSITORY, CALLER_PRIVATE
   GH_TOKEN or GITHUB_TOKEN
   JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN
   GITHUB_STEP_SUMMARY (optional)
-  POST_DEPLOY_FIXTURE, POST_DEPLOY_WRITES (tests only)
+  POST_DEPLOY_FIXTURE, POST_DEPLOY_WRITES, POST_DEPLOY_STATE (tests only)
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 KEY_RE = re.compile(r"\bDEV-(\d+)\b", re.IGNORECASE)
@@ -64,7 +69,20 @@ PARTIAL_RE = re.compile(
     re.IGNORECASE,
 )
 REVERT_RE = re.compile(r"^\s*revert\b|\bthis reverts commit\b", re.IGNORECASE)
-RELEASE_TITLE_RE = re.compile(r"^\s*release\b", re.IGNORECASE)
+REVERT_COMMIT_RE = re.compile(r"\bthis reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)
+REVERT_PR_RE = re.compile(
+    r"\breverts\s+(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>\d+)\b",
+    re.IGNORECASE,
+)
+PR_URL_RE = re.compile(
+    r"https://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(?P<num>\d+)\b",
+    re.IGNORECASE,
+)
+QUOTED_REVERT_RE = re.compile(r'^\s*revert\s+"([^"]+)"', re.IGNORECASE)
+RELEASE_TITLE_RE = re.compile(
+    r"^\s*(?:DEV-\d+\s*:\s*)?release\b|\brelease\s+v?\d",
+    re.IGNORECASE,
+)
 RELATE_RE = re.compile(
     r"\b(?:relate[sd]?\s+to|related\s+to|refs?|references?|see|mention(?:s|ed)?)\b"
     r".{0,40}\bDEV-(\d+)\b",
@@ -132,7 +150,7 @@ LIVE_PHRASES = (
     "production verification",
 )
 SECTION_RE = re.compile(
-    r"(?im)^(?:#{1,6}\s*)?(done when|acceptance criteria)\s*:?\s*$"
+    r"(?im)^(?:#{1,6}\s*)?(done when|acceptance criteria|acceptance)\s*:?\s*$"
 )
 UNCHECKED_TASK = re.compile(r"^\s*[-*]\s+\[\s\]\s+", re.MULTILINE)
 CHECKED_TASK = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", re.MULTILINE)
@@ -145,15 +163,24 @@ COMPLETION_RE = re.compile(
 MARKER_PREFIX = "post-deploy-jira:"
 JIRA_ENV_NAMES = ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN")
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+WRITE_UNCERTAIN_STATUSES = {500, 502, 503, 504}
 MAX_ATTEMPTS = 4
-MAX_RETRY_SLEEP = 30.0
+MAX_RETRY_AFTER = 60.0
 PAGE_SIZE = 100
+OVERLAY_REPOS = {
+    "wilkes-liberty/wilkesliberty-overlay",
+    "wilkes-liberty/infra-overlay",
+}
 
 
 def truthy(value: str | None, default: bool = False) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def writes_enabled(value: str | None) -> bool:
+    return (value or "").strip().lower() == "false"
 
 
 def normalize_key(number: str) -> str:
@@ -172,7 +199,10 @@ def keys_in(text: str) -> list[str]:
 
 
 def _negated_before(text: str, start: int) -> bool:
-    window = text[max(0, start - 32) : start]
+    line_start = text.rfind("\n", 0, start) + 1
+    sentence_start = max(text.rfind(".", line_start, start), text.rfind("!", line_start, start), text.rfind("?", line_start, start))
+    window_start = line_start if sentence_start < line_start else sentence_start + 1
+    window = text[window_start:start]
     return bool(NEGATION_RE.search(window))
 
 
@@ -302,6 +332,28 @@ def issue_fields(issue: dict) -> dict:
     return fields if isinstance(fields, dict) else issue
 
 
+def normalize_topic_text(text: str) -> str:
+    return re.sub(r"[-_]+", " ", (text or "").lower())
+
+
+def topic_forms(topic: str) -> set[str]:
+    forms = {topic, topic + "s"}
+    if topic == "proxy":
+        forms.add("proxies")
+    if topic == "access":
+        forms.add("accesses")
+    if topic.endswith("y") and topic not in {"proxy"}:
+        forms.add(topic[:-1] + "ies")
+    return forms
+
+
+def topic_matches(normalized: str, topic: str) -> bool:
+    for form in topic_forms(topic):
+        if re.search(rf"\b{re.escape(form)}\b", normalized):
+            return True
+    return False
+
+
 def topic_hold_reason(issue: dict) -> str | None:
     fields = issue_fields(issue)
     blobs = [str(fields.get("summary") or "")]
@@ -320,9 +372,9 @@ def topic_hold_reason(issue: dict) -> str | None:
                 blobs.append(str(component.get("name") or ""))
             else:
                 blobs.append(str(component))
-    combined = " ".join(blobs).lower()
+    combined = normalize_topic_text(" ".join(blobs))
     for topic in HOLD_TOPICS:
-        if re.search(rf"\b{re.escape(topic)}\b", combined):
+        if topic_matches(combined, topic):
             return f"{topic} topic requires a recorded check before Done"
     return None
 
@@ -342,9 +394,11 @@ def proxy_hold_reason(issue: dict, proxy_deployed: bool) -> str | None:
                 blobs.append(str(component.get("name") or ""))
             else:
                 blobs.append(str(component))
-    combined = " ".join(blobs).lower()
+    combined = normalize_topic_text(" ".join(blobs))
     for topic in PROXY_TOPICS:
-        if topic in combined:
+        if topic_matches(combined, topic) or (
+            " " in topic and topic.replace("-", " ") in combined
+        ):
             return "overlay deploy skipped the VPS proxy; proxy ticket held"
     return None
 
@@ -361,7 +415,13 @@ def section_without_completion(text: str, comments_text: str) -> str | None:
     return "Done when or acceptance criteria has no recorded completion"
 
 
-def outstanding_check(issue: dict, proxy_deployed: bool = False) -> str | None:
+def overlay_repository(repository: str) -> bool:
+    return (repository or "").strip().lower() in OVERLAY_REPOS
+
+
+def outstanding_check(
+    issue: dict, proxy_deployed: bool = False, repository: str = ""
+) -> str | None:
     """Return a reason to leave the ticket open, or None if none is detected."""
     fields = issue_fields(issue)
     labels = fields.get("labels") or []
@@ -370,9 +430,10 @@ def outstanding_check(issue: dict, proxy_deployed: bool = False) -> str | None:
     topic = topic_hold_reason(issue)
     if topic:
         return topic
-    proxy = proxy_hold_reason(issue, proxy_deployed)
-    if proxy:
-        return proxy
+    if overlay_repository(repository):
+        proxy = proxy_hold_reason(issue, proxy_deployed)
+        if proxy:
+            return proxy
     for label in labels:
         name = str(label).strip().lower()
         if name in LIVE_LABELS:
@@ -464,25 +525,25 @@ def already_commented(issue: dict, marker: str) -> bool:
     return False
 
 
-def had_automatic_close(issue: dict) -> bool:
-    for comment in issue_comments(issue):
-        text = comment_body_text(comment) if isinstance(comment, dict) else str(comment)
-        if MARKER_PREFIX in text:
-            return True
-    return False
+def history_sort_key(history: dict) -> str:
+    return str(history.get("created") or "")
 
 
-def reopened_after_automatic_close(issue: dict) -> str | None:
+def reopened_or_left_done(issue: dict) -> str | None:
     changelog = issue.get("changelog")
     if changelog is None:
         return "Jira history could not be read"
     if not isinstance(changelog, list):
         return "Jira history could not be read"
-    saw_done = False
-    left_done = False
-    for history in changelog:
-        if not isinstance(history, dict):
-            continue
+    if issue.get("changelog_incomplete"):
+        return "Jira history is incomplete"
+    ordered = sorted(
+        [item for item in changelog if isinstance(item, dict)],
+        key=history_sort_key,
+    )
+    saw_ready = False
+    left_ready = False
+    for history in ordered:
         for item in history.get("items") or []:
             if not isinstance(item, dict):
                 continue
@@ -490,16 +551,14 @@ def reopened_after_automatic_close(issue: dict) -> str | None:
                 continue
             to_status = str(item.get("toString") or "")
             from_status = str(item.get("fromString") or "")
-            if to_status == DONE_STATUS:
-                saw_done = True
-            if saw_done and from_status == DONE_STATUS and to_status != DONE_STATUS:
-                left_done = True
-    if had_automatic_close(issue) and (
-        left_done or issue_status(issue) == READY_STATUS
-    ):
-        return "ticket was reopened after an earlier automatic close"
-    if left_done and had_automatic_close(issue):
-        return "ticket was reopened after an earlier automatic close"
+            if from_status == DONE_STATUS and to_status != DONE_STATUS:
+                return "ticket left Done and needs manual review"
+            if to_status == READY_STATUS:
+                if saw_ready or left_ready:
+                    return "ticket was reopened into Ready for release"
+                saw_ready = True
+            elif saw_ready and to_status and to_status != READY_STATUS:
+                left_ready = True
     return None
 
 
@@ -528,6 +587,88 @@ class FixtureTransport:
             self.data = json.load(handle)
         self.writes_path = writes_path
         self.writes: list[dict] = []
+        self.state_path = os.environ.get("POST_DEPLOY_STATE")
+        self.issues: dict[str, dict] = {}
+        self._seed_issues()
+        self.faults = self.data.get("faults") or {}
+        self.fault_counts: dict[str, int] = {}
+        if self.state_path and Path(self.state_path).exists():
+            saved = json.loads(Path(self.state_path).read_text())
+            if isinstance(saved, dict) and isinstance(saved.get("issues"), dict):
+                for key, value in saved["issues"].items():
+                    if isinstance(value, dict):
+                        self.issues[key] = value
+                counts = saved.get("fault_counts")
+                if isinstance(counts, dict):
+                    self.fault_counts = {
+                        str(key): int(value)
+                        for key, value in counts.items()
+                        if isinstance(value, int)
+                    }
+            elif isinstance(saved, dict):
+                for key, value in saved.items():
+                    if isinstance(value, dict):
+                        self.issues[key] = value
+
+    def _seed_issues(self) -> None:
+        jira = self.data.get("jira") or {}
+        comment_pages: dict[str, list[tuple[int, list]]] = {}
+        changelog_pages: dict[str, list[tuple[int, list, bool]]] = {}
+        for path, payload in jira.items():
+            if not isinstance(payload, dict):
+                continue
+            if path.startswith("/rest/api/3/issue/") and "?fields=" in path:
+                key = path.split("/rest/api/3/issue/", 1)[1].split("?", 1)[0]
+                self.issues.setdefault(
+                    key, {"key": key, "fields": {}, "comments": [], "changelog": []}
+                )
+                self.issues[key]["fields"] = payload.get("fields") or self.issues[key]["fields"]
+                self.issues[key]["key"] = payload.get("key") or key
+            elif path.startswith("/rest/api/3/issue/") and path.split("?", 1)[0].endswith("/comment"):
+                key = path.split("/rest/api/3/issue/", 1)[1].split("/", 1)[0]
+                self.issues.setdefault(
+                    key, {"key": key, "fields": {}, "comments": [], "changelog": []}
+                )
+                query = urllib.parse.parse_qs(urllib.parse.urlparse("https://x" + path).query)
+                start = int((query.get("startAt") or ["0"])[0])
+                comment_pages.setdefault(key, []).append(
+                    (start, list(payload.get("comments") or []))
+                )
+            elif path.startswith("/rest/api/3/issue/") and path.split("?", 1)[0].endswith("/changelog"):
+                key = path.split("/rest/api/3/issue/", 1)[1].split("/", 1)[0]
+                self.issues.setdefault(
+                    key, {"key": key, "fields": {}, "comments": [], "changelog": []}
+                )
+                values = payload.get("values")
+                if values is None:
+                    values = payload.get("histories")
+                query = urllib.parse.parse_qs(urllib.parse.urlparse("https://x" + path).query)
+                start = int((query.get("startAt") or ["0"])[0])
+                changelog_pages.setdefault(key, []).append(
+                    (start, list(values or []), bool(payload.get("incomplete")))
+                )
+        for key, pages in comment_pages.items():
+            pages.sort(key=lambda item: item[0])
+            comments: list = []
+            for _start, batch in pages:
+                comments.extend(batch)
+            self.issues[key]["comments"] = comments
+        for key, pages in changelog_pages.items():
+            pages.sort(key=lambda item: item[0])
+            values: list = []
+            incomplete = False
+            for _start, batch, flag in pages:
+                values.extend(batch)
+                incomplete = incomplete or flag
+            self.issues[key]["changelog"] = values
+            if incomplete:
+                self.issues[key]["changelog_incomplete"] = True
+
+    def _persist(self) -> None:
+        if self.state_path:
+            Path(self.state_path).write_text(
+                json.dumps({"issues": self.issues, "fault_counts": self.fault_counts})
+            )
 
     def _record(self, kind: str, method: str, path: str, body: Any) -> None:
         entry = {"kind": kind, "method": method, "path": path, "body": body}
@@ -574,14 +715,112 @@ class FixtureTransport:
             "pageInfo": {"hasNextPage": False},
         }
 
+    def _issue_key_from_path(self, path: str) -> str | None:
+        bare = path.split("?", 1)[0]
+        prefix = "/rest/api/3/issue/"
+        if not bare.startswith(prefix):
+            return None
+        return bare[len(prefix) :].split("/", 1)[0]
+
+    def _maybe_fault(self, method: str, path: str) -> dict | None:
+        bare = path.split("?", 1)[0]
+        key = f"{method} {bare}"
+        fault = self.faults.get(key) or self.faults.get(f"{method} {path}")
+        if not isinstance(fault, dict):
+            return None
+        count = self.fault_counts.get(key, 0)
+        limit = int(fault.get("times") or 1)
+        if count >= limit:
+            return None
+        self.fault_counts[key] = count + 1
+        self._persist()
+        return fault
+
     def jira(self, method: str, path: str, body: Any = None) -> Any:
         if method != "GET":
             self._record("jira", method, path, body)
+            issue_key = self._issue_key_from_path(path)
+            fault = self._maybe_fault(method, path)
+            bare = path.split("?", 1)[0]
+            if issue_key and issue_key in self.issues:
+                issue = self.issues[issue_key]
+                if bare.endswith("/comment"):
+                    save = True if fault is None else bool(fault.get("save", True))
+                    if save:
+                        comment_body = ""
+                        if isinstance(body, dict):
+                            comment_body = adf_text(body.get("body"))
+                        issue.setdefault("comments", []).append({"body": comment_body})
+                        self._persist()
+                elif bare.endswith("/transitions"):
+                    save = True if fault is None else bool(fault.get("save", True))
+                    if save:
+                        fields = issue.setdefault("fields", {})
+                        previous = ""
+                        status = fields.get("status")
+                        if isinstance(status, dict):
+                            previous = str(status.get("name") or "")
+                        fields["status"] = {"name": DONE_STATUS}
+                        issue.setdefault("changelog", []).append(
+                            {
+                                "created": datetime.now(timezone.utc).isoformat(),
+                                "items": [
+                                    {
+                                        "field": "status",
+                                        "fromString": previous or READY_STATUS,
+                                        "toString": DONE_STATUS,
+                                    }
+                                ],
+                            }
+                        )
+                        self._persist()
+            if fault:
+                code = fault.get("code")
+                if code == "timeout":
+                    raise UncertainWrite("request failed")
+                if isinstance(code, int) and code in WRITE_UNCERTAIN_STATUSES:
+                    raise UncertainWrite(f"HTTP {code}")
+                if isinstance(code, int):
+                    raise RuntimeError(f"HTTP {code}")
             jira = self.data.get("jira") or {}
             key = f"{method} {path}"
             if key in jira:
                 return jira[key]
             return {}
+        issue_key = self._issue_key_from_path(path)
+        bare = path.split("?", 1)[0]
+        if issue_key and issue_key in self.issues:
+            issue = self.issues[issue_key]
+            if "?fields=" in path:
+                return {"key": issue_key, "fields": issue.get("fields") or {}}
+            if bare.endswith("/comment"):
+                comments = list(issue.get("comments") or [])
+                query = urllib.parse.parse_qs(urllib.parse.urlparse("https://x" + path).query)
+                start = int((query.get("startAt") or ["0"])[0])
+                max_results = int((query.get("maxResults") or [str(PAGE_SIZE)])[0])
+                page = comments[start : start + max_results]
+                return {
+                    "comments": page,
+                    "total": len(comments),
+                    "startAt": start,
+                    "maxResults": max_results,
+                }
+            if bare.endswith("/changelog"):
+                values = list(issue.get("changelog") or [])
+                query = urllib.parse.parse_qs(urllib.parse.urlparse("https://x" + path).query)
+                start = int((query.get("startAt") or ["0"])[0])
+                max_results = int((query.get("maxResults") or [str(PAGE_SIZE)])[0])
+                page = values[start : start + max_results]
+                payload = {
+                    "values": page,
+                    "total": len(values),
+                    "startAt": start,
+                    "maxResults": max_results,
+                    "isLast": start + len(page) >= len(values),
+                }
+                if issue.get("changelog_incomplete"):
+                    payload["incomplete"] = True
+                return payload
         jira = self.data.get("jira") or {}
         if "nextPageToken=" in path and "jira-search-next" in jira:
             return jira["jira-search-next"]
@@ -589,6 +828,7 @@ class FixtureTransport:
             return self._lookup(jira, path)
         except RuntimeError as error:
             raise RuntimeError(f"missing jira fixture for {path}") from error
+
 
 
 class _StripAuthOnHostChange(urllib.request.HTTPRedirectHandler):
@@ -604,15 +844,29 @@ class _StripAuthOnHostChange(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+class RetryTooLong(RuntimeError):
+    pass
+
+
+class UncertainWrite(RuntimeError):
+    def __init__(self, status: str):
+        super().__init__(status)
+        self.status = status
+
+
 def retry_delay(headers: Any, attempt: int) -> float:
     raw = None
     if headers is not None:
         raw = headers.get("Retry-After")
     if raw:
         try:
-            return min(max(float(raw), 0.0), MAX_RETRY_SLEEP)
+            delay = max(float(raw), 0.0)
         except (TypeError, ValueError):
-            pass
+            delay = min(float(2**attempt), 8.0)
+        else:
+            if delay > MAX_RETRY_AFTER:
+                raise RetryTooLong("Retry-After delay is too long for this run")
+            return delay
     return min(float(2**attempt), 8.0)
 
 
@@ -679,9 +933,9 @@ class LiveTransport:
         request.add_header("Authorization", f"Basic {self.jira_basic}")
         if body is not None:
             request.add_header("Content-Type", "application/json")
-        return self._read(request)
+        return self._read(request, write=method != "GET")
 
-    def _read(self, request: urllib.request.Request) -> Any:
+    def _read(self, request: urllib.request.Request, write: bool = False) -> Any:
         last_error: Exception | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
@@ -692,12 +946,23 @@ class LiveTransport:
                 return json.loads(payload)
             except urllib.error.HTTPError as error:
                 last_error = error
-                if error.code in RETRY_STATUSES and attempt < MAX_ATTEMPTS - 1:
+                if error.code == 429 and attempt < MAX_ATTEMPTS - 1:
                     time.sleep(retry_delay(error.headers, attempt))
                     continue
+                if (
+                    not write
+                    and error.code in WRITE_UNCERTAIN_STATUSES
+                    and attempt < MAX_ATTEMPTS - 1
+                ):
+                    time.sleep(retry_delay(error.headers, attempt))
+                    continue
+                if write and error.code in WRITE_UNCERTAIN_STATUSES:
+                    raise UncertainWrite(f"HTTP {error.code}") from error
                 raise RuntimeError(f"HTTP {error.code}") from error
             except urllib.error.URLError as error:
                 last_error = error
+                if write:
+                    raise UncertainWrite("request failed") from error
                 if attempt < MAX_ATTEMPTS - 1:
                     time.sleep(retry_delay(None, attempt))
                     continue
@@ -748,7 +1013,12 @@ def list_new_commits(client: Any, repository: str, previous: str, new: str) -> t
         f"{urllib.parse.quote(previous, safe='')}...{urllib.parse.quote(new, safe='')}"
     )
     payload = client.github("GET", path)
-    commits = payload.get("commits") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        raise RuntimeError("compare did not return an object")
+    status = str(payload.get("status") or "")
+    if status not in {"ahead", "identical"}:
+        raise RuntimeError("compare status is not ahead or identical")
+    commits = payload.get("commits")
     if not isinstance(commits, list):
         raise RuntimeError("compare did not return commits")
     total = payload.get("total_commits")
@@ -838,12 +1108,129 @@ def closing_issue_refs(client: Any, repository: str, pull: dict) -> list[tuple[s
     return refs
 
 
+def first_line(text: str) -> str:
+    blob = text or ""
+    return blob.splitlines()[0] if blob else ""
+
+
+def is_revert_text(text: str) -> bool:
+    blob = text or ""
+    first = first_line(blob)
+    return bool(
+        REVERT_RE.search(first)
+        or REVERT_COMMIT_RE.search(blob)
+        or REVERT_PR_RE.search(blob)
+        or QUOTED_REVERT_RE.search(first)
+    )
+
+
+def is_release_text(text: str) -> bool:
+    return bool(RELEASE_TITLE_RE.search(first_line(text)))
+
+
+def revert_targets(text: str, repository: str) -> dict[str, list]:
+    blob = text or ""
+    first = first_line(blob)
+    commits: list[str] = []
+    pulls: list[tuple[str, int]] = []
+    titles: list[str] = []
+    seen_commits: set[str] = set()
+    seen_pulls: set[tuple[str, int]] = set()
+    for match in REVERT_COMMIT_RE.finditer(blob):
+        sha = match.group(1).lower()
+        if sha not in seen_commits:
+            seen_commits.add(sha)
+            commits.append(sha)
+    for match in REVERT_PR_RE.finditer(blob):
+        repo = match.group("repo") or repository
+        number = int(match.group("num"))
+        item = (repo, number)
+        if item not in seen_pulls:
+            seen_pulls.add(item)
+            pulls.append(item)
+    if is_revert_text(blob):
+        for match in PR_URL_RE.finditer(blob):
+            item = (match.group("repo"), int(match.group("num")))
+            if item not in seen_pulls:
+                seen_pulls.add(item)
+                pulls.append(item)
+    quoted = QUOTED_REVERT_RE.search(first)
+    if quoted:
+        titles.append(quoted.group(1))
+    return {"commits": commits, "pulls": pulls, "titles": titles}
+
+
+def keys_closed_by_text(text: str) -> list[str]:
+    if is_revert_text(text) or is_release_text(text):
+        return []
+    return closing_keys_in(text)
+
+
+def keys_closed_by_pull(client: Any, repository: str, pull: dict) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add_keys(keys: list[str]) -> None:
+        for key in keys:
+            if key not in seen:
+                seen.add(key)
+                found.append(key)
+
+    title = str(pull.get("title") or "")
+    body = str(pull.get("body") or "")
+    add_keys(keys_closed_by_text(title))
+    add_keys(keys_closed_by_text(body))
+    for issue_repo, issue_number in closing_issue_refs(client, repository, pull):
+        issue = closed_issue(client, issue_repo, issue_number)
+        add_keys(keys_closed_by_text(str(issue.get("title") or "")))
+        add_keys(keys_closed_by_text(str(issue.get("body") or "")))
+    return found
+
+
+def resolve_short_sha(client: Any, repository: str, sha: str) -> str:
+    payload = client.github(
+        "GET", f"repos/{repository}/commits/{urllib.parse.quote(sha, safe='')}"
+    )
+    full = str((payload or {}).get("sha") or "")
+    if not SHA_RE.fullmatch(full):
+        raise RuntimeError("could not resolve reverted commit")
+    return full
+
+
+def keys_for_reverted_commit(client: Any, repository: str, sha: str) -> list[str]:
+    full = resolve_short_sha(client, repository, sha)
+    payload = client.github("GET", f"repos/{repository}/commits/{full}")
+    message = str(((payload or {}).get("commit") or {}).get("message") or "")
+    found = keys_closed_by_text(message)
+    seen = set(found)
+    for pull in pulls_for_commit(client, repository, full):
+        pull = full_pull(client, repository, pull)
+        for key in keys_closed_by_pull(client, repository, pull):
+            if key not in seen:
+                seen.add(key)
+                found.append(key)
+    return found
+
+
+def keys_for_reverted_pull(client: Any, repository: str, number: int) -> list[str]:
+    pull = full_pull(client, repository, {"number": number})
+    return keys_closed_by_pull(client, repository, pull)
+
+
 def collect_candidates(
-    client: Any, repository: str, commits: list[dict]
-) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
+    client: Any,
+    repository: str,
+    commits: list[dict],
+    later_commits: list[dict] | None = None,
+) -> tuple[dict[str, dict], dict[str, dict], dict[str, str], dict[str, str], bool]:
     close: dict[str, dict] = {}
     mention: dict[str, dict] = {}
     partial: dict[str, str] = {}
+    revert_holds: dict[str, str] = {}
+    reverts: list[dict] = []
+    seen_reverts: set[str] = set()
+    pulls_by_title: dict[str, list[dict]] = {}
+    ambiguous = False
 
     def add_close(key: str, evidence: dict) -> None:
         close.setdefault(key, evidence)
@@ -857,12 +1244,12 @@ def collect_candidates(
 
     def consider_text(text: str, evidence: dict, *, title: bool = False) -> None:
         blob = text or ""
-        first = blob.splitlines()[0] if blob else ""
-        if REVERT_RE.search(first):
+        first = first_line(blob)
+        if is_revert_text(blob):
             for key in keys_in(blob):
                 add_mention(key, {**evidence, "source": "revert"})
             return
-        if title and RELEASE_TITLE_RE.search(first) and not closing_keys_in(first):
+        if (title or evidence.get("source") == "commit") and is_release_text(first):
             for key in keys_in(blob):
                 add_mention(key, {**evidence, "source": "release-title"})
             for key in partial_keys_in(blob):
@@ -876,44 +1263,149 @@ def collect_candidates(
             if key not in close:
                 add_mention(key, evidence)
 
-    seen_prs: set[int] = set()
-    for commit in commits:
-        sha = str(commit.get("sha") or "")
-        message = str(((commit.get("commit") or {}).get("message") or commit.get("message") or ""))
-        consider_text(message, {"source": "commit", "sha": sha, "subject": message.splitlines()[0] if message else ""})
-        if not SHA_RE.fullmatch(sha):
+    def remember_revert(text: str, evidence: dict, later: bool) -> None:
+        if not is_revert_text(text):
+            return
+        ident = f"commit:{evidence.get('sha')}"
+        if ident in seen_reverts:
+            existing = next(
+                item
+                for item in reverts
+                if f"commit:{item['evidence'].get('sha')}" == ident
+            )
+            existing["text"] = f"{existing['text']}\n{text}"
+            return
+        seen_reverts.add(ident)
+        reverts.append({"text": text, "evidence": evidence, "later": later})
+
+    def walk(commit_list: list[dict], later: bool) -> None:
+        seen_prs: set[int] = set()
+        for commit in commit_list:
+            sha = str(commit.get("sha") or "")
+            message = str(
+                ((commit.get("commit") or {}).get("message") or commit.get("message") or "")
+            )
+            evidence = {
+                "source": "commit",
+                "sha": sha,
+                "subject": first_line(message),
+            }
+            remember_revert(message, evidence, later)
+            if not later:
+                consider_text(message, evidence)
+            if not SHA_RE.fullmatch(sha):
+                continue
+            for pull in pulls_for_commit(client, repository, sha):
+                number = pull.get("number")
+                if not isinstance(number, int) or number in seen_prs:
+                    continue
+                seen_prs.add(number)
+                pull = full_pull(client, repository, pull)
+                title = str(pull.get("title") or "")
+                body = str(pull.get("body") or "")
+                branch = str(
+                    ((pull.get("head") or {}).get("ref") or pull.get("head_ref") or "")
+                )
+                pull_evidence = {"source": "pull", "number": number, "sha": sha}
+                pulls_by_title.setdefault(title, []).append(pull)
+                remember_revert(title, pull_evidence, later)
+                remember_revert(body, {**pull_evidence, "source": "closing-keyword"}, later)
+                if later:
+                    continue
+                if not pull_is_merged(pull):
+                    for key in keys_in(title) + keys_in(body) + keys_in(branch):
+                        add_mention(key, {**pull_evidence, "source": "unmerged-pull"})
+                    continue
+                consider_text(title, pull_evidence, title=True)
+                consider_text(body, {**pull_evidence, "source": "closing-keyword"})
+                for key in keys_in(branch):
+                    add_mention(key, {**pull_evidence, "source": "branch"})
+                for issue_repo, issue_number in closing_issue_refs(
+                    client, repository, pull
+                ):
+                    issue = closed_issue(client, issue_repo, issue_number)
+                    issue_title = str(issue.get("title") or "")
+                    issue_body = str(issue.get("body") or "")
+                    issue_evidence = {
+                        "source": "closed-issue",
+                        "number": issue_number,
+                        "repository": issue_repo,
+                        "sha": sha,
+                    }
+                    consider_text(issue_title, issue_evidence, title=True)
+                    consider_text(issue_body, issue_evidence)
+
+    walk(commits, later=False)
+    if later_commits:
+        walk(later_commits, later=True)
+
+    target_counts: dict[str, int] = {}
+    for item in reverts:
+        text = item["text"]
+        targets = revert_targets(text, repository)
+        mapped: list[str] = []
+        mapped_ok = False
+        try:
+            for sha in targets["commits"]:
+                mapped.extend(keys_for_reverted_commit(client, repository, sha))
+                mapped_ok = True
+                target_counts[f"commit:{sha}"] = target_counts.get(f"commit:{sha}", 0) + 1
+            for repo, number in targets["pulls"]:
+                mapped.extend(keys_for_reverted_pull(client, repo, number))
+                mapped_ok = True
+                ident = f"pull:{repo}#{number}"
+                target_counts[ident] = target_counts.get(ident, 0) + 1
+            for title in targets["titles"]:
+                matches = pulls_by_title.get(title) or []
+                if len(matches) == 1:
+                    mapped.extend(keys_closed_by_pull(client, repository, matches[0]))
+                    mapped_ok = True
+                    ident = f"title:{title}"
+                    target_counts[ident] = target_counts.get(ident, 0) + 1
+                elif keys_closed_by_text(title) or keys_in(title):
+                    mapped.extend(keys_closed_by_text(title) or keys_in(title))
+                    mapped_ok = True
+                    ident = f"title:{title}"
+                    target_counts[ident] = target_counts.get(ident, 0) + 1
+                else:
+                    ambiguous = True
+            named = keys_in(text)
+            if named:
+                mapped.extend(named)
+                mapped_ok = True
+            if is_revert_text(text) and QUOTED_REVERT_RE.search(first_line(text)):
+                quoted = QUOTED_REVERT_RE.search(first_line(text))
+                if quoted and is_revert_text(quoted.group(1)):
+                    for key in mapped or list(close):
+                        revert_holds.setdefault(key, "repeated revert needs review")
+            if not mapped_ok:
+                ambiguous = True
+        except Exception:
+            ambiguous = True
             continue
-        for pull in pulls_for_commit(client, repository, sha):
-            number = pull.get("number")
-            if not isinstance(number, int) or number in seen_prs:
-                continue
-            seen_prs.add(number)
-            pull = full_pull(client, repository, pull)
-            title = str(pull.get("title") or "")
-            body = str(pull.get("body") or "")
-            branch = str(((pull.get("head") or {}).get("ref") or pull.get("head_ref") or ""))
-            evidence = {"source": "pull", "number": number, "sha": sha}
-            if not pull_is_merged(pull):
-                for key in keys_in(title) + keys_in(body) + keys_in(branch):
-                    add_mention(key, {**evidence, "source": "unmerged-pull"})
-                continue
-            consider_text(title, evidence, title=True)
-            consider_text(body, {**evidence, "source": "closing-keyword"})
-            for key in keys_in(branch):
-                add_mention(key, {**evidence, "source": "branch"})
-            for issue_repo, issue_number in closing_issue_refs(client, repository, pull):
-                issue = closed_issue(client, issue_repo, issue_number)
-                issue_title = str(issue.get("title") or "")
-                issue_body = str(issue.get("body") or "")
-                issue_evidence = {
-                    "source": "closed-issue",
-                    "number": issue_number,
-                    "repository": issue_repo,
-                    "sha": sha,
-                }
-                consider_text(issue_title, issue_evidence, title=True)
-                consider_text(issue_body, issue_evidence)
-    return close, mention, partial
+        reason = (
+            "later revert after the selected range"
+            if item["later"]
+            else "reverted in this release"
+        )
+        for key in mapped:
+            revert_holds.setdefault(key, reason)
+
+    if any(count > 1 for count in target_counts.values()):
+        for key in list(close) + list(revert_holds):
+            revert_holds[key] = "repeated revert needs review"
+
+    if ambiguous:
+        for key in list(close):
+            revert_holds[key] = "ambiguous revert"
+        return close, mention, partial, revert_holds, True
+
+    for key in list(close):
+        if key in revert_holds:
+            close.pop(key, None)
+            mention.setdefault(key, {"source": "revert"})
+    return close, mention, partial, revert_holds, False
+
 
 
 def jira_paginate_comments(client: Any, key: str) -> list[dict]:
@@ -942,9 +1434,10 @@ def jira_paginate_comments(client: Any, key: str) -> list[dict]:
     return comments
 
 
-def jira_paginate_changelog(client: Any, key: str) -> list[dict]:
+def jira_paginate_changelog(client: Any, key: str) -> tuple[list[dict], bool]:
     histories: list[dict] = []
     start = 0
+    incomplete = False
     quoted = urllib.parse.quote(key)
     while True:
         payload = client.jira(
@@ -962,6 +1455,9 @@ def jira_paginate_changelog(client: Any, key: str) -> list[dict]:
         histories.extend(batch)
         total = payload.get("total")
         start += len(batch)
+        if payload.get("incomplete"):
+            incomplete = True
+            break
         if not batch:
             break
         if isinstance(total, int) and start >= total:
@@ -971,8 +1467,9 @@ def jira_paginate_changelog(client: Any, key: str) -> list[dict]:
         if len(batch) < PAGE_SIZE and not isinstance(total, int):
             break
         if start > 2000:
+            incomplete = True
             break
-    return histories
+    return histories, incomplete
 
 
 def jira_get_issue(client: Any, key: str) -> dict:
@@ -982,7 +1479,10 @@ def jira_get_issue(client: Any, key: str) -> dict:
         raise RuntimeError("issue payload was not an object")
     payload = dict(payload)
     payload["comments"] = jira_paginate_comments(client, key)
-    payload["changelog"] = jira_paginate_changelog(client, key)
+    histories, incomplete = jira_paginate_changelog(client, key)
+    payload["changelog"] = histories
+    if incomplete:
+        payload["changelog_incomplete"] = True
     return payload
 
 
@@ -1170,28 +1670,137 @@ def render_report(
                 lines.append(f"- {item['key']}")
         else:
             lines.append("No ticket was closed before the stop.")
+        partial_items = report.get("partial") or []
+        if partial_items:
+            lines.append("Tickets with a comment or an unfinished transition:")
+            for item in partial_items:
+                lines.append(f"- {item['key']}: {item['reason']}")
     write_summary(lines)
 
 
 def hold_reason_for(
-    issue: dict, proxy_deployed: bool, partial_reason: str | None
+    issue: dict,
+    proxy_deployed: bool,
+    partial_reason: str | None,
+    repository: str = "",
+    revert_reason: str | None = None,
 ) -> str | None:
+    if revert_reason:
+        return revert_reason
     if partial_reason:
         return partial_reason
-    reopen = reopened_after_automatic_close(issue)
+    reopen = reopened_or_left_done(issue)
     if reopen:
         return reopen
-    return outstanding_check(issue, proxy_deployed=proxy_deployed)
+    return outstanding_check(
+        issue, proxy_deployed=proxy_deployed, repository=repository
+    )
+
+
+def caller_refusal() -> str | None:
+    caller = (os.environ.get("CALLER_REPOSITORY") or "").strip()
+    private = (os.environ.get("CALLER_PRIVATE") or "").strip().lower()
+    repository = (os.environ.get("REPOSITORY") or "").strip()
+    if caller.lower() == "wilkes-liberty/shared-ci" or private not in {
+        "true",
+        "1",
+        "yes",
+    }:
+        return "Post-deploy Jira runs only from a private caller repository."
+    if not caller or caller != repository:
+        return "Repository input must equal the caller repository."
+    return None
+
+
+def refuse_public(message: str) -> int:
+    error(message)
+    write_summary(["## Post-deploy Jira", "", message])
+    return 1
+
+
+def marker_present(client: Any, key: str, marker: str) -> bool:
+    comments = jira_paginate_comments(client, key)
+    issue = {"comments": comments}
+    return already_commented(issue, marker)
+
+
+def post_comment_reconciled(client: Any, key: str, text: str, marker: str) -> str | None:
+    try:
+        jira_comment(client, key, text)
+        return None
+    except UncertainWrite:
+        pass
+    except RetryTooLong:
+        raise
+    try:
+        if marker_present(client, key, marker):
+            return None
+    except Exception:
+        return "comment write was uncertain and comments could not be re-read"
+    try:
+        jira_comment(client, key, text)
+        return None
+    except UncertainWrite:
+        try:
+            if marker_present(client, key, marker):
+                return None
+        except Exception:
+            return "comment write was uncertain and comments could not be re-read"
+        return "comment was not stored; ticket left retryable"
+    except RetryTooLong:
+        raise
+    return None
+
+
+def transition_reconciled(
+    client: Any, key: str, transition_id: str, marker: str
+) -> str | None:
+    try:
+        jira_transition(client, key, transition_id)
+        return None
+    except UncertainWrite:
+        pass
+    except RetryTooLong:
+        raise
+    try:
+        fresh = jira_get_issue(client, key)
+    except Exception:
+        return "transition write was uncertain and status could not be re-read"
+    if issue_status(fresh) == DONE_STATUS:
+        return None
+    if issue_status(fresh) != READY_STATUS:
+        return "status changed before transition"
+    if reopened_or_left_done(fresh):
+        return reopened_or_left_done(fresh)
+    try:
+        jira_transition(client, key, transition_id)
+        return None
+    except UncertainWrite:
+        try:
+            fresh = jira_get_issue(client, key)
+        except Exception:
+            return "transition write was uncertain and status could not be re-read"
+        if issue_status(fresh) == DONE_STATUS:
+            return None
+        return "transition did not complete; ticket left retryable"
+    except RetryTooLong:
+        raise
+    return None
 
 
 def run(client: Any | None = None) -> int:
+    refusal = caller_refusal()
+    if refusal:
+        return refuse_public(refusal)
+
     repository = os.environ.get("REPOSITORY", "")
     previous = os.environ.get("PREVIOUS_VERSION", "")
     new = os.environ.get("NEW_VERSION", "")
+    deployed = os.environ.get("DEPLOYED_VERSION") or new
     run_url = os.environ.get("DEPLOY_RUN_URL", "")
     deploy_ok = truthy(os.environ.get("DEPLOY_SUCCEEDED"), default=False)
     health_ok = truthy(os.environ.get("HEALTH_CHECK_PASSED"), default=False)
-    dry_run = truthy(os.environ.get("DRY_RUN"), default=True)
+    dry_run = not writes_enabled(os.environ.get("DRY_RUN"))
     proxy_deployed = truthy(os.environ.get("PROXY_DEPLOYED"), default=False)
 
     if not deploy_ok or not health_ok:
@@ -1244,14 +1853,16 @@ def run(client: Any | None = None) -> int:
                 "## Post-deploy Jira",
                 "",
                 "Previously deployed version is empty. Jira was not changed.",
-                "Recover by dispatching this workflow with the explicit version "
-                "range that the failed or skipped run should have processed.",
+                "Recover from the private caller repository with the explicit "
+                "version range that the failed or skipped run should have processed.",
             ]
         )
         return 1
 
     try:
         validate_inputs(repository, previous, new, run_url)
+        if deployed and not VERSION_RE.fullmatch(deployed):
+            raise Skip("deployed version is not a safe ref; skipped")
     except Skip as skip:
         warn(skip.message)
         write_summary(["## Post-deploy Jira", "", skip.message])
@@ -1264,6 +1875,7 @@ def run(client: Any | None = None) -> int:
         "untouched": [],
         "mentions": [],
         "stale": [],
+        "partial": [],
         "dry_run": dry_run,
     }
     lookup_failed = False
@@ -1271,16 +1883,30 @@ def run(client: Any | None = None) -> int:
     try:
         new_sha = resolve_commit(client, repository, new)
         commits, truncated = list_new_commits(client, repository, previous, new)
-        close, mention, partial = collect_candidates(client, repository, commits)
-        if truncated:
+        later_commits: list[dict] = []
+        later_truncated = False
+        if deployed and deployed != new:
+            later_commits, later_truncated = list_new_commits(
+                client, repository, new, deployed
+            )
+        close, mention, partial, revert_holds, ambiguous = collect_candidates(
+            client, repository, commits, later_commits
+        )
+        if truncated or later_truncated:
             for key in list(close):
                 report["review"].append(
                     {"key": key, "reason": "commit list was truncated; left open"}
                 )
                 close.pop(key, None)
+        if ambiguous:
+            for key in sorted(set(list(close) + list(revert_holds) + list(mention))):
+                if key in close or key in revert_holds:
+                    report["review"].append({"key": key, "reason": "ambiguous revert"})
+                    close.pop(key, None)
         comment = factual_comment(repository, previous, new, new_sha, run_url)
         marker = marker_for(repository, new, new_sha)
 
+        held_keys = set(revert_holds)
         for key, evidence in sorted(close.items()):
             try:
                 issue = jira_get_issue(client, key)
@@ -1302,7 +1928,13 @@ def run(client: Any | None = None) -> int:
                     {"key": key, "reason": f"status is {status or 'unknown'}"}
                 )
                 continue
-            reason = hold_reason_for(issue, proxy_deployed, partial.get(key))
+            reason = hold_reason_for(
+                issue,
+                proxy_deployed,
+                partial.get(key),
+                repository=repository,
+                revert_reason=revert_holds.get(key),
+            )
             if reason:
                 report["review"].append({"key": key, "reason": reason})
                 continue
@@ -1324,29 +1956,89 @@ def run(client: Any | None = None) -> int:
                     {"key": key, "reason": "dry-run: would move to Done", "evidence": evidence}
                 )
                 continue
-            if not already_commented(issue, marker):
-                jira_comment(client, key, comment)
-            fresh = jira_get_issue(client, key)
+            commented = already_commented(issue, marker)
+            if not commented:
+                comment_error = post_comment_reconciled(client, key, comment, marker)
+                if comment_error:
+                    lookup_failed = True
+                    report["partial"].append({"key": key, "reason": comment_error})
+                    report["review"].append({"key": key, "reason": comment_error})
+                    continue
+                commented = True
+            try:
+                fresh = jira_get_issue(client, key)
+            except Exception:
+                lookup_failed = True
+                report["partial"].append(
+                    {"key": key, "reason": "comment stored; ticket could not be re-read"}
+                )
+                report["review"].append(
+                    {"key": key, "reason": "comment stored; ticket could not be re-read"}
+                )
+                continue
             if issue_status(fresh) != READY_STATUS:
                 report["untouched"].append(
                     {"key": key, "reason": "status changed before transition"}
                 )
+                if commented:
+                    report["partial"].append(
+                        {
+                            "key": key,
+                            "reason": "comment stored; status changed before transition",
+                        }
+                    )
                 continue
-            fresh_reason = hold_reason_for(fresh, proxy_deployed, partial.get(key))
+            fresh_reason = hold_reason_for(
+                fresh,
+                proxy_deployed,
+                partial.get(key),
+                repository=repository,
+                revert_reason=revert_holds.get(key),
+            )
             if fresh_reason:
                 report["review"].append({"key": key, "reason": fresh_reason})
+                if commented:
+                    report["partial"].append(
+                        {
+                            "key": key,
+                            "reason": f"comment stored; held before transition ({fresh_reason})",
+                        }
+                    )
                 continue
-            jira_transition(client, key, transition_id)
+            transition_error = transition_reconciled(
+                client, key, transition_id, marker
+            )
+            if transition_error:
+                lookup_failed = True
+                report["partial"].append(
+                    {
+                        "key": key,
+                        "reason": f"comment stored; {transition_error}",
+                    }
+                )
+                report["review"].append(
+                    {"key": key, "reason": f"comment stored; {transition_error}"}
+                )
+                continue
             report["closed"].append(
                 {"key": key, "reason": "moved to Done", "evidence": evidence}
             )
 
+        for key, reason in sorted(revert_holds.items()):
+            if any(item["key"] == key for item in report["review"]):
+                continue
+            if any(item["key"] == key for item in report["closed"]):
+                continue
+            report["review"].append({"key": key, "reason": reason})
+
         for key, evidence in sorted(mention.items()):
-            if key in close:
+            if key in close or key in held_keys:
                 continue
             reason = "mentioned without explicit closing wording"
             if key in partial:
                 reason = partial[key]
+            if key in revert_holds:
+                reason = revert_holds[key]
             report["mentions"].append({"key": key, "reason": reason, "evidence": evidence})
 
         for key, reason in sorted(partial.items()):
@@ -1358,6 +2050,18 @@ def run(client: Any | None = None) -> int:
                     report["review"].append({"key": key, "reason": reason})
 
         report["stale"] = stale_ready_tickets(client, datetime.now(timezone.utc))
+    except RetryTooLong:
+        render_report(
+            repository,
+            previous,
+            new,
+            run_url,
+            dry_run,
+            report,
+            incomplete="Retry-After delay is too long for this run.",
+        )
+        error("Retry-After delay is too long for this run.")
+        return 1
     except Exception:
         render_report(
             repository,
@@ -1379,12 +2083,13 @@ def run(client: Any | None = None) -> int:
             run_url,
             dry_run,
             report,
-            incomplete="One or more ticket lookups failed. Re-run with the same version range.",
+            incomplete="One or more ticket lookups or writes failed. Re-run with the same version range.",
         )
-        error("One or more ticket lookups failed. Re-run with the same version range.")
+        error("One or more ticket lookups or writes failed. Re-run with the same version range.")
         return 1
     render_report(repository, previous, new, run_url, dry_run, report)
     return 0
+
 
 
 def main() -> int:
