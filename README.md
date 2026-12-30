@@ -494,6 +494,220 @@ is `action_required` and the triggering workflow is not this readiness
 workflow, so the diagnostic does not loop on its own result. Callers
 pinned at `@v1` pick the diagnostic up after that alias moves.
 
+### post-deploy-jira.yml — close Ready for release tickets after production
+
+A merge can move a DEV ticket to Ready for release. Done requires a verified
+production deploy. Call this workflow from `webcms`, `ui` and
+`wilkesliberty-overlay` after the production health check passes. One short
+hosted job lists commits newly contained in the deployed version. Only
+explicit closing wording that names the ticket (`Fixes DEV-123`,
+`Closes DEV-123`, `Resolves DEV-123`) may close it. A bare key in a commit
+subject, pull request title or branch name is a mention. `Part of`,
+`Left for`, negations such as `This does not fix DEV-100`, reverts, and
+release titles that list tickets do not close. If any associated pull
+request says the work is partial, the ticket is held.
+
+Authors must write one line per ticket: `Fixes DEV-123` when the ticket is
+finished, or `Part of DEV-123` otherwise. A Markdown link after the closing
+word, such as `Fixes [DEV-123](https://example.atlassian.net/browse/DEV-123)`,
+also counts. A bare key in a title still closes nothing.
+
+A ticket moves to Done only when it is currently Ready for release and the
+script finds positive evidence that it is eligible. Hold by default for
+alert, backup, certificate, drift, runner, access and security topics,
+including plural, hyphenated and underscored forms (summary, type,
+components and labels); any open native task, Markdown checkbox or subtask;
+and any `Done when`, `Acceptance criteria` or `## Acceptance` section
+without recorded completion. A held ticket gets no transition and is listed
+with its reason. Associated pull requests must be merged. A Done transition
+must exist before a comment is posted. Complete Jira history is required.
+A ticket that ever left Done, or that was reopened into Ready for release,
+is held for manual review, whether the earlier close was automatic or
+manual. The normal move from To Do to Ready for release still allows
+closure. Doubt leaves the ticket open and lists it for review.
+
+Reverts are collected before any ticket is closed. A revert vetoes the
+original change even when the revert text does not repeat the ticket key.
+The original is resolved through `This reverts commit <sha>`, a quoted
+original pull request title, `Reverts owner/repo#123`, or the original
+pull request URL. If a revert cannot be mapped, every candidate in that
+run is held. A recovery range also checks reverts between the selected
+range and the currently deployed version. Repeated reverts are held for
+review. A release pull request does not close the other tickets it lists,
+including a title that starts with a key.
+
+The same report lists DEV tickets that have been in Ready for release for
+more than 3 days. There is no separate schedule. Dry-run is the default;
+writes need `dry-run: false`. `deploy-succeeded` and `health-check-passed`
+default to false and must be passed as true after those checks succeed.
+A failed deploy or failed health check changes nothing. Running the job
+again does not duplicate comments or transitions.
+
+If a Jira update fails or is skipped, the next deploy only reads changes
+since the last recorded version. Recover from a private caller repository
+with the explicit `previous-version` and `new-version` range that the
+failed run should have processed, and pass `deployed-version` when
+production has already moved past that range. This public repository does
+not offer a manual dispatch. An empty previous version, a lookup failure,
+or a non-HTTPS Jira URL is a visible failure. Missing Jira credentials emit
+a warning and skip without failing the deploy. HTTP 429 may be retried
+because the request was rejected. A comment or transition write that
+returns 500, 502, 503, 504 or a timeout is re-read before any further
+attempt. `Retry-After` is honored in full; if the requested delay is too
+long for the run, the job stops and reports.
+
+The workflow runs only when called from a private repository, and the
+`repository` input must equal that caller. Execution from this public
+repository, from a public caller, or with a mismatched repository is
+refused before any Jira request. Logs and summaries from a refused public
+run do not include ticket keys, titles, descriptions, pull request links,
+versions or deployment details. Tracker credentials stay in the private
+caller. Concurrent closure runs share one `post-deploy-jira` group and do
+not cancel a job that is already running.
+
+Tickets created automatically by Linear are out of scope.
+
+Jira credentials are read only from these GitHub secrets:
+
+| Secret | Purpose |
+| --- | --- |
+| `JIRA_BASE_URL` | `https://<site>.atlassian.net` |
+| `JIRA_EMAIL` | Atlassian account email for the API token |
+| `JIRA_API_TOKEN` | API token |
+
+Least Jira permissions: browse DEV issues, add comments, and transition
+issues from Ready for release to Done. Do not grant Jira admin or user
+management. With no secret set, the job reports that it was skipped and
+does not fail the deploy. The workflow token needs `contents: read`,
+`pull-requests: read` and `issues: read`.
+
+Adopt it only after `v1` contains this workflow:
+
+```yaml
+  update-jira:
+    needs: deploy-production
+    if: success()
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    uses: Wilkes-Liberty/shared-ci/.github/workflows/post-deploy-jira.yml@v1
+    with:
+      repository: ${{ github.repository }}
+      previous-version: ${{ needs.deploy-production.outputs.previous-version }}
+      new-version: ${{ needs.deploy-production.outputs.new-version }}
+      deploy-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      deploy-succeeded: true
+      health-check-passed: true
+      proxy-deployed: false
+      dry-run: true
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+```
+
+If the caller stores those secrets only in its production environment, pass
+`jira-environment: production` (or the environment name the caller already
+uses). Do not move or create environments as part of adopting this workflow.
+
+`wilkesliberty-overlay` must pass the overlay commits, not the core pins.
+`scripts/prepare-deploy.sh` writes `OVERLAY_SHA` and `PREVIOUS_OVERLAY_SHA`
+to the job environment. `steps.binding.outputs.ref` and
+`steps.binding.outputs.previous_ref` are core pins and must not be used as
+the Jira version range. Capture the overlay SHAs as job outputs, and pass
+`proxy-deployed: ${{ inputs.deploy_vps }}`. An overlay deploy that skips
+the VPS proxy (`deploy_vps` defaults to false) must not close proxy tickets.
+
+```yaml
+    outputs:
+      previous-version: ${{ steps.overlay-versions.outputs.previous }}
+      new-version: ${{ steps.overlay-versions.outputs.new }}
+```
+
+```yaml
+      - name: Capture overlay versions for Jira
+        id: overlay-versions
+        run: |
+          echo "previous=${PREVIOUS_OVERLAY_SHA}" >> "$GITHUB_OUTPUT"
+          echo "new=${OVERLAY_SHA}" >> "$GITHUB_OUTPUT"
+```
+
+Install this recovery workflow in each private caller (`webcms`, `ui` and
+`wilkesliberty-overlay`). It accepts an explicit previous and new version,
+calls the reusable workflow, uses that repository's secrets, and keeps logs
+and summaries in the private repository:
+
+```yaml
+name: Recover post-deploy Jira
+on:
+  workflow_dispatch:
+    inputs:
+      previous-version:
+        description: Start of the explicit recovery range.
+        required: true
+        type: string
+      new-version:
+        description: End of the explicit recovery range.
+        required: true
+        type: string
+      deployed-version:
+        description: Currently deployed version. Required for recovery.
+        required: true
+        type: string
+      deploy-run-url:
+        description: URL of the production deploy workflow run.
+        required: true
+        type: string
+      proxy-deployed:
+        description: True only when the recovered deploy also converged the VPS proxy.
+        required: false
+        type: boolean
+        default: false
+      dry-run:
+        description: When true, report only. Writes need an explicit false.
+        required: false
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+jobs:
+  recover:
+    uses: Wilkes-Liberty/shared-ci/.github/workflows/post-deploy-jira.yml@v1
+    with:
+      repository: ${{ github.repository }}
+      previous-version: ${{ inputs.previous-version }}
+      new-version: ${{ inputs.new-version }}
+      deployed-version: ${{ inputs.deployed-version }}
+      deploy-run-url: ${{ inputs.deploy-run-url }}
+      deploy-succeeded: true
+      health-check-passed: true
+      proxy-deployed: ${{ inputs.proxy-deployed }}
+      dry-run: ${{ inputs.dry-run }}
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+```
+
+Do not adopt this caller until a shared-ci release containing the workflow
+is available at `v1`. Leave `dry-run: true` until an operator turns writes on.
+
+Later activation, after this pull request is reviewed and left unmerged
+until then:
+
+1. Merge only after review.
+2. Tag a release and advance `v1` in a separate maintainer action.
+3. Store `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` in each private
+   caller, or in that caller's existing production environment.
+4. Add the caller job and the private recovery workflow, still with
+   `dry-run: true`.
+5. After dry-run reports look right, set `dry-run: false`.
+
+This pull request does not perform those steps.
+
 ## Versioning
 
 Consumers pin the floating major tag (`@v1`). Exact releases are tagged

@@ -1,0 +1,183 @@
+name: Post-deploy Jira
+
+# After a production deploy passes its health check, find DEV tickets whose
+# merge is newly contained in the deployed version and move a ticket to Done
+# only from Ready for release when the script finds positive evidence that
+# the ticket is eligible. A bare key is not enough: only closing wording
+# that names the ticket may close it.
+#
+# Call this workflow from a private production deploy after the health check
+# succeeds. A failed deploy or failed health check must not call it; if it is
+# called with deploy-succeeded or health-check-passed false or unset, the
+# script changes nothing. Dry-run is the default. Writes need dry-run: false.
+#
+# This workflow is reusable only. Manual recovery belongs in a private caller
+# repository, using that repository's secrets, logs and summaries.
+#
+# Secrets (optional; missing values skip the job with a warning and do not
+# fail the deploy):
+#   JIRA_BASE_URL    https://<site>.atlassian.net
+#   JIRA_EMAIL       Atlassian account email for the API token
+#   JIRA_API_TOKEN   API token
+# Least Jira permissions: browse DEV issues, add comments, transition issues
+# from Ready for release to Done. Do not grant admin or user-management.
+# If those secrets live only in a GitHub environment, pass jira-environment.
+#
+# Trust: the script is fetched from Wilkes-Liberty/shared-ci at
+# job.workflow_sha, never from the caller tree, and runs with python3 -I.
+# Inputs arrive through env. Commit, pull request and ticket text is never
+# interpolated into a shell.
+#
+# Callers:
+#   jobs:
+#     update-jira:
+#       uses: Wilkes-Liberty/shared-ci/.github/workflows/post-deploy-jira.yml@v1
+#
+# One short hosted job per production deploy. This workflow does not deploy.
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: Caller repository as owner/name. Must equal the caller.
+        type: string
+        required: true
+      previous-version:
+        description: Previously deployed version, tag, or commit.
+        type: string
+        required: true
+      new-version:
+        description: Newly deployed version, tag, or commit.
+        type: string
+        required: true
+      deployed-version:
+        description: Currently deployed version when recovering an earlier range.
+        type: string
+        required: false
+        default: ""
+      deploy-run-url:
+        description: URL of the production deploy workflow run.
+        type: string
+        required: true
+      deploy-succeeded:
+        description: Must be true after a successful deploy. Unset or false changes nothing.
+        type: boolean
+        default: false
+      health-check-passed:
+        description: Must be true after a successful health check. Unset or false changes nothing.
+        type: boolean
+        default: false
+      proxy-deployed:
+        description: True only when this deploy also converged the VPS proxy.
+        type: boolean
+        default: false
+      dry-run:
+        description: When true, report only. Writes need an explicit false.
+        type: boolean
+        default: true
+      jira-environment:
+        description: Optional GitHub environment that holds the Jira secrets.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      JIRA_BASE_URL:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: post-deploy-jira
+  cancel-in-progress: false
+
+jobs:
+  update-jira:
+    name: Update Jira after production deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.jira-environment }}
+    steps:
+      - name: Refuse a public or mismatched caller
+        env:
+          CALLER_REPOSITORY: ${{ github.repository }}
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
+          CALLER_VISIBILITY: ${{ github.repository_visibility }}
+          REPOSITORY: ${{ inputs.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${CALLER_REPOSITORY}" = "Wilkes-Liberty/shared-ci" ]; then
+            echo "::error::Post-deploy Jira runs only from a private caller repository."
+            exit 1
+          fi
+          if [ "${CALLER_PRIVATE}" != "true" ] && [ "${CALLER_VISIBILITY}" != "private" ]; then
+            echo "::error::Post-deploy Jira runs only from a private caller repository."
+            exit 1
+          fi
+          if [ "${REPOSITORY}" != "${CALLER_REPOSITORY}" ]; then
+            echo "::error::Repository input must equal the caller repository."
+            exit 1
+          fi
+
+      - name: Skip when Jira credentials are unset
+        id: credentials
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${JIRA_BASE_URL}" ] || [ -z "${JIRA_EMAIL}" ] || [ -z "${JIRA_API_TOKEN}" ]; then
+            echo "::warning::Jira credentials are not set. Post-deploy Jira update skipped."
+            echo "Jira credentials are not set. Post-deploy Jira update skipped."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the trusted script
+        if: steps.credentials.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: Wilkes-Liberty/shared-ci
+          SCRIPTS_REF: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCRIPTS_REF}" ]; then
+            echo "::error::job.workflow_sha is empty; cannot locate the trusted script."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/trusted"
+          gh api "repos/${SOURCE_REPO}/contents/.github/scripts/post-deploy-jira.py?ref=${SCRIPTS_REF}" \
+            -H "Accept: application/vnd.github.raw" \
+            > "$RUNNER_TEMP/trusted/post-deploy-jira.py"
+          if ! [ -s "$RUNNER_TEMP/trusted/post-deploy-jira.py" ]; then
+            echo "::error::could not fetch post-deploy-jira.py from ${SOURCE_REPO}@${SCRIPTS_REF}."
+            exit 1
+          fi
+
+      - name: Reconcile Ready for release tickets
+        if: steps.credentials.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          PREVIOUS_VERSION: ${{ inputs.previous-version }}
+          NEW_VERSION: ${{ inputs.new-version }}
+          DEPLOYED_VERSION: ${{ inputs.deployed-version }}
+          DEPLOY_RUN_URL: ${{ inputs.deploy-run-url }}
+          DEPLOY_SUCCEEDED: ${{ inputs.deploy-succeeded }}
+          HEALTH_CHECK_PASSED: ${{ inputs.health-check-passed }}
+          PROXY_DEPLOYED: ${{ inputs.proxy-deployed }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: python3 -I "$RUNNER_TEMP/trusted/post-deploy-jira.py"
