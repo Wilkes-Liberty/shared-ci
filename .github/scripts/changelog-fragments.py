@@ -1238,7 +1238,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             # load_fragments quotes front-matter lines. A rejected pending
             # transaction, including a missing opt-in, reports only the
             # generic failure so that text stays out of the CI log.
-            return emit(pending_errors)
+            return emit(pending_errors, "Changelog fragments OK.")
         errors.extend(fragment_errors)
         if correction and pending:
             errors.append(PENDING_ERROR)
