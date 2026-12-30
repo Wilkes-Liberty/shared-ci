@@ -2,14 +2,22 @@ name: Post-deploy Jira
 
 # After a production deploy passes its health check, find DEV tickets whose
 # merge is newly contained in the deployed version and move a ticket to Done
-# only from Ready for release when no live or acceptance check is outstanding.
+# only from Ready for release when the script finds positive evidence that
+# the ticket is eligible. A bare key is not enough: only closing wording
+# that names the ticket may close it.
 #
 # Call this workflow from a production deploy after the health check succeeds.
 # A failed deploy or failed health check must not call it; if it is called
-# with deploy-succeeded or health-check-passed false, the script changes
-# nothing. Dry-run is the default. Writes need dry-run: false.
+# with deploy-succeeded or health-check-passed false or unset, the script
+# changes nothing. Dry-run is the default. Writes need dry-run: false.
 #
-# Secrets (optional; missing values skip the job and do not fail the deploy):
+# Recovery: if a run fails or is skipped, the next deploy only reads changes
+# since the last recorded version. Dispatch this workflow, or re-run the
+# caller job, with the explicit previous-version and new-version range that
+# the failed run should have processed.
+#
+# Secrets (optional; missing values skip the job with a warning and do not
+# fail the deploy):
 #   JIRA_BASE_URL    https://<site>.atlassian.net
 #   JIRA_EMAIL       Atlassian account email for the API token
 #   JIRA_API_TOKEN   API token
@@ -48,13 +56,17 @@ on:
         type: string
         required: true
       deploy-succeeded:
-        description: False when the deploy failed. The job then changes nothing.
+        description: Must be true after a successful deploy. Unset or false changes nothing.
         type: boolean
-        default: true
+        default: false
       health-check-passed:
-        description: False when the health check failed. The job then changes nothing.
+        description: Must be true after a successful health check. Unset or false changes nothing.
         type: boolean
-        default: true
+        default: false
+      proxy-deployed:
+        description: True only when this deploy also converged the VPS proxy.
+        type: boolean
+        default: false
       dry-run:
         description: When true, report only. Writes need an explicit false.
         type: boolean
@@ -66,17 +78,55 @@ on:
         required: false
       JIRA_API_TOKEN:
         required: false
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Caller repository as owner/name.
+        type: string
+        required: true
+      previous-version:
+        description: Start of the explicit recovery range.
+        type: string
+        required: true
+      new-version:
+        description: End of the explicit recovery range.
+        type: string
+        required: true
+      deploy-run-url:
+        description: URL of the production deploy workflow run.
+        type: string
+        required: true
+      deploy-succeeded:
+        description: Must be true after a successful deploy.
+        type: boolean
+        default: false
+      health-check-passed:
+        description: Must be true after a successful health check.
+        type: boolean
+        default: false
+      proxy-deployed:
+        description: True only when this deploy also converged the VPS proxy.
+        type: boolean
+        default: false
+      dry-run:
+        description: When true, report only. Writes need an explicit false.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
   pull-requests: read
   issues: read
 
+concurrency:
+  group: post-deploy-jira-${{ inputs.repository }}-${{ inputs.new-version }}
+  cancel-in-progress: false
+
 jobs:
   update-jira:
     name: Update Jira after production deploy
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Skip when Jira credentials are unset
         id: credentials
@@ -87,6 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${JIRA_BASE_URL}" ] || [ -z "${JIRA_EMAIL}" ] || [ -z "${JIRA_API_TOKEN}" ]; then
+            echo "::warning::Jira credentials are not set. Post-deploy Jira update skipped."
             echo "Jira credentials are not set. Post-deploy Jira update skipped."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -124,6 +175,7 @@ jobs:
           DEPLOY_RUN_URL: ${{ inputs.deploy-run-url }}
           DEPLOY_SUCCEEDED: ${{ inputs.deploy-succeeded }}
           HEALTH_CHECK_PASSED: ${{ inputs.health-check-passed }}
+          PROXY_DEPLOYED: ${{ inputs.proxy-deployed }}
           DRY_RUN: ${{ inputs.dry-run }}
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
           JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}

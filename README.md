@@ -499,19 +499,40 @@ pinned at `@v1` pick the diagnostic up after that alias moves.
 A merge can move a DEV ticket to Ready for release. Done requires a verified
 production deploy. Call this workflow from `webcms`, `ui` and
 `wilkesliberty-overlay` after the production health check passes. One short
-hosted job lists commits newly contained in the deployed version, collects
-`DEV-<number>` keys from commit subjects, pull request titles, pull request
-bodies, branch names, and issues those pull requests explicitly close, and
-moves a ticket to Done only when it is currently Ready for release and the
-script finds no outstanding live or acceptance check. A title that only
-resembles a ticket summary is not a match. A pull request that merely
-mentions or relates to a key does not close it. Doubt leaves the ticket open
-and lists it for review.
+hosted job lists commits newly contained in the deployed version. Only
+explicit closing wording that names the ticket (`Fixes DEV-123`,
+`Closes DEV-123`, `Resolves DEV-123`) may close it. A bare key in a commit
+subject, pull request title or branch name is a mention. `Part of`,
+`Left for`, negations such as `This does not fix DEV-100`, reverts, and
+release titles that list tickets do not close. If any associated pull
+request says the work is partial, the ticket is held.
+
+A ticket moves to Done only when it is currently Ready for release and the
+script finds positive evidence that it is eligible. Hold by default for
+alert, backup, certificate, drift, runner, access and security topics
+(summary, type, components and labels); any open native task, Markdown
+checkbox or subtask; and any `Done when` or `Acceptance criteria` section
+without recorded completion. A held ticket gets no transition and is listed
+with its reason. Associated pull requests must be merged. A Done transition
+must exist before a comment is posted. A ticket reopened after an earlier
+automatic close is held. Doubt leaves the ticket open and lists it for
+review.
 
 The same report lists DEV tickets that have been in Ready for release for
 more than 3 days. There is no separate schedule. Dry-run is the default;
-writes need `dry-run: false`. A failed deploy or failed health check changes
-nothing. Running the job again does not duplicate comments or transitions.
+writes need `dry-run: false`. `deploy-succeeded` and `health-check-passed`
+default to false and must be passed as true after those checks succeed.
+A failed deploy or failed health check changes nothing. Running the job
+again does not duplicate comments or transitions.
+
+If a Jira update fails or is skipped, the next deploy only reads changes
+since the last recorded version. Recover by dispatching this workflow, or
+re-running the caller job, with the explicit `previous-version` and
+`new-version` range that the failed run should have processed. An empty
+previous version, a lookup failure, or a non-HTTPS Jira URL is a visible
+failure. Missing Jira credentials emit a warning and skip without failing
+the deploy. HTTP 429 and 5xx responses retry a bounded number of times and
+honor `Retry-After`.
 
 Jira credentials are read only from these GitHub secrets:
 
@@ -543,11 +564,36 @@ Adopt it only after `v1` contains this workflow:
       previous-version: ${{ needs.deploy-production.outputs.previous-version }}
       new-version: ${{ needs.deploy-production.outputs.new-version }}
       deploy-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      deploy-succeeded: true
+      health-check-passed: true
+      proxy-deployed: false
       dry-run: true
     secrets:
       JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
       JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
       JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+```
+
+`wilkesliberty-overlay` must pass the overlay commits, not the core pins.
+`scripts/prepare-deploy.sh` writes `OVERLAY_SHA` and `PREVIOUS_OVERLAY_SHA`
+to the job environment. `steps.binding.outputs.ref` and
+`steps.binding.outputs.previous_ref` are core pins and must not be used as
+the Jira version range. Capture the overlay SHAs as job outputs, and pass
+`proxy-deployed: ${{ inputs.deploy_vps }}`. An overlay deploy that skips
+the VPS proxy (`deploy_vps` defaults to false) must not close proxy tickets.
+
+```yaml
+    outputs:
+      previous-version: ${{ steps.overlay-versions.outputs.previous }}
+      new-version: ${{ steps.overlay-versions.outputs.new }}
+```
+
+```yaml
+      - name: Capture overlay versions for Jira
+        id: overlay-versions
+        run: |
+          echo "previous=${PREVIOUS_OVERLAY_SHA}" >> "$GITHUB_OUTPUT"
+          echo "new=${OVERLAY_SHA}" >> "$GITHUB_OUTPUT"
 ```
 
 Do not adopt this caller until a shared-ci release containing the workflow
